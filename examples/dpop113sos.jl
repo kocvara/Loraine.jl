@@ -43,7 +43,7 @@ set_attribute(model, "maxit", 300)
 
 @polyvar x y
 
-k = 4
+k = 2
 epsi = 1/(2^(k - 1))
 
 g1 = y * (x^2 + y^2)

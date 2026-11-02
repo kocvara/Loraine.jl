@@ -29,22 +29,22 @@ function LinearAlgebra.mul!(
     return C
 end
 
-# loraine = Loraine.Optimizer{Float64x4}
-# import Dualization
-# dual_loraine = Dualization.dual_optimizer(loraine)
-# solver = optimizer_with_attributes(dual_loraine, MOI.Silent() => false)
+loraine = Loraine.Optimizer{Float64x4}
+import Dualization
+dual_loraine = Dualization.dual_optimizer(loraine)
+solver = optimizer_with_attributes(dual_loraine, MOI.Silent() => false)
 
-solver = optimizer_with_attributes(Brisk.Optimizer, MOI.Silent() => false)
+# solver = optimizer_with_attributes(Brisk.Optimizer, MOI.Silent() => false)
 
 model = SOSModel(solver)
-# set_attribute(model, "initpoint", 1)
-# set_attribute(model, "eDIMACS", 1e-22)
-# set_attribute(model, "maxit", 300)
-set_attribute(model, "prec", "qd")
+set_attribute(model, "initpoint", 1)
+set_attribute(model, "eDIMACS", 1e-26)
+set_attribute(model, "maxit", 300)
+# set_attribute(model, "prec", "qd")
 
 @polyvar x y
 
-k = 7
+k = 5
 epsi = 1/(2^(k - 1))
 
 g1 = y - x^3
@@ -53,7 +53,7 @@ g3 = y
 g4 = 1 - y
 p = y - 3 * epsi^2 * x + 2 * epsi^3
 S = @set g1 >= 0 && g2 >= 0 && g3 >= 0 && g4 >= 0
-d = 15
+d = 5
 
 @variable(model, α)
 @objective(model, Max, α)
