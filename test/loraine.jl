@@ -108,11 +108,15 @@ end
             solver = model.model.optimizer.solver.solver
             @test solver.datasparsity == datasparsity
             component = only(solver.model.schur_buffer[3])
-            LRO = Loraine.Solvers.LRO
-            buffered =
-                LRO.BufferedModelForSchur(solver.model.model, datasparsity)
-            @test component.last_dense ==
-                  only(buffered.schur_buffer[3]).last_dense
+            # LRO chooses its dense boundary with a cost model. Check that
+            # the requested option rebuilt the same workspace as fresh setup.
+            fresh = Loraine.LRO.buffer_for_schur_complement(
+                solver.model.model,
+                datasparsity,
+            )
+            expected = only(fresh[3])
+            @test component.last_dense == expected.last_dense
+            @test component.permutation == expected.permutation
         end
     end
 end
@@ -177,7 +181,7 @@ end
 function singular_schur_solver()
     LS = Loraine.Solvers
     LRO = LS.LRO
-    model = LRO.Model(
+    model = LRO.DualModel(
         [sparse(Matrix{Float64}(I, 2, 2))],
         [spzeros(2, 2) for _ in 1:1, _ in 1:2],
         zeros(2),
