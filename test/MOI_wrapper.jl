@@ -41,6 +41,9 @@ function tests()
             r"test_attribute_SolveTimeSec$",
             r"test_attribute_RawStatusString$",
             r"test_objective_ObjectiveFunction_blank$",
+            # No variables: the `NLPModelMeta` of `LowRankOpt.Model` requires
+            # `nvar >= 1` so `copy_to` errors with "Nonsensical dimensions".
+            r"test_conic_empty_matrix$",
 
             # Warning: too many regularizations of H, giving up
             r"test_linear_transform$",

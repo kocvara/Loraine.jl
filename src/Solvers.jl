@@ -66,7 +66,7 @@ function LinearAlgebra.mul!(
     return LinearAlgebra.mul!(C, A.matrix, B.matrix, α, β)
 end
 
-mutable struct MySolver{T,M}
+mutable struct MySolver{T,M,W}
     # main options
     kit::Int64
     tol_cg::T
@@ -81,12 +81,13 @@ mutable struct MySolver{T,M}
     initpoint::Int64
     timing::Int64
     maxit::Int64
-    datasparsity::Int64
 
     to::TimerOutput
 
     # model and preprocessed model data
     model::M
+    # Jacobian products and Schur assembly of the free-variable model
+    workspace::W
 
     predict::Bool
 
@@ -107,8 +108,8 @@ mutable struct MySolver{T,M}
 
     err::NTuple{6,T}
 
-    X::LRO.VectorizedConeVector{T}
-    S::LRO.VectorizedConeVector{T}
+    X::LRO.VectorizedConeVector{T,Vector{T}}
+    S::LRO.VectorizedConeVector{T,Vector{T}}
     y::Vector{T}
     yold::Vector{T}
     delX::Vector{Matrix{T}}
@@ -130,7 +131,7 @@ mutable struct MySolver{T,M}
     DDsi::Vector{Vector{T}}
 
     Rp::Vector{T}
-    Rd::LRO.VectorizedConeVector{T}
+    Rd::LRO.VectorizedConeVector{T,Vector{T}}
 
     cg_iter_pre::Int64
     cg_iter_cor::Int64
@@ -157,7 +158,7 @@ mutable struct MySolver{T,M}
     # Per-block dim×2 scratch for the products of `ScaledDirection`
     step_tmp::Vector{Matrix{T}}
     # Newton RHS buffer; reused as block scratch after its Jacobian product.
-    sol_buffer::LRO.VectorizedConeVector{T}
+    sol_buffer::LRO.VectorizedConeVector{T,Vector{T}}
 
     function MySolver{T}(
         kit::Int64,
@@ -173,11 +174,11 @@ mutable struct MySolver{T,M}
         initpoint::Int64,
         timing::Int64,
         maxit::Int64,
-        datasparsity::Int64,
-        model::LRO.DualModel{T,A},
-    ) where {T,A}
-        buffered_model = LRO.BufferedDualModel(model, datasparsity)
-        solver = new{T,typeof(buffered_model)}()
+        dense_condition,
+        model::LRO.DualModel{T},
+    ) where {T}
+        workspace = LRO.ModelWorkspace(LRO.primal_model(model); dense_condition)
+        solver = new{T,typeof(model),typeof(workspace)}()
         solver.kit = kit
         solver.tol_cg = tol_cg
         solver.tol_cg_up = tol_cg_up
@@ -191,8 +192,8 @@ mutable struct MySolver{T,M}
         solver.initpoint = initpoint
         solver.timing = timing
         solver.maxit = maxit
-        solver.datasparsity = datasparsity
-        solver.model = buffered_model
+        solver.model = model
+        solver.workspace = workspace
         return solver
     end
 end
@@ -203,7 +204,7 @@ struct RankOneBlock{T}
 end
 
 mutable struct MyM{T,M,F,C}
-    const model::M
+    const model::M # `LRO.ModelWorkspace`
     AAAATtau_fact::F
     const Umat::Vector{Matrix{T}}
     const Z::Vector{Matrix{T}}
@@ -246,7 +247,7 @@ mutable struct Halpha{T,M,F}
     end
 end
 
-function Halpha(solver::MySolver{T,M}) where {T,M}
+function Halpha(solver::MySolver{T,M,W}) where {T,M,W}
     F = Union{Nothing,Diagonal{T,Vector{T}}}
     if LRO.num_scalars(solver.model) > 0
         factor =
@@ -254,12 +255,12 @@ function Halpha(solver::MySolver{T,M}) where {T,M}
             Cholesky{T,Matrix{T}}
         F = Union{F,factor}
     end
-    return Halpha{T,M,F}(solver.kit)
+    return Halpha{T,W,F}(solver.kit)
 end
 
-struct Solver{T,M,H} <: SolverCore.AbstractOptimizationSolver
+struct Solver{T,S,H} <: SolverCore.AbstractOptimizationSolver
     model::LRO.Model{T}
-    solver::MySolver{T,M}
+    solver::S
     halpha::H
     stats::SolverCore.GenericExecutionStats{T,Vector{T},Vector{T},Any}
 end
@@ -267,7 +268,7 @@ end
 function Solver{T}(src::Union{LRO.Model,LRO.DualModel}; kws...) where {T}
     model = LRO.primal_model(src)
     dual = LRO.dual_model(model)
-    options = Dict(kw[1] => kw[2] for kw in kws)
+    options = Dict(string(kw[1]) => kw[2] for kw in kws)
     stats = SolverCore.GenericExecutionStats(model)
     solver, halpha = load(dual, options; T)
     solver.X = LRO.VectorizedConeVector(zeros(T, dual.meta.nvar), dual.dim)
@@ -297,12 +298,6 @@ function SolverCore.solve!(
         field = Symbol(kw[1])
         if field == :verbose
             field = :verb # TODO rename to :verbose to follow NLPModels convention
-        end
-        if field == :datasparsity && kw[2] != solver.solver.datasparsity
-            # The Schur buffer depends on `datasparsity`.
-            model = solver.solver.model
-            model.schur_buffer =
-                LRO.buffer_for_schur_complement(model.model, kw[2])
         end
         setproperty!(solver.solver, field, kw[2])
     end
@@ -343,7 +338,7 @@ const DEFAULT_OPTIONS = Dict{String,Any}(
     "initpoint" => 0,
     "timing" => 1,
     "maxit" => 100,
-    "datasparsity" => 8,
+    "dense_condition" => LRO.default_dense_condition(),
 )
 
 function load(model, options::Dict; T = Float64)
@@ -360,7 +355,8 @@ function load(model, options::Dict; T = Float64)
     initpoint = Int64(get(options, "initpoint", 0))
     timing = Int64(get(options, "timing", 1))
     maxit = Int64(get(options, "maxit", 100))
-    datasparsity = Int64(get(options, "datasparsity", 8))
+    dense_condition =
+        get(options, "dense_condition", LRO.default_dense_condition())
 
     solver = MySolver{T}(
         kit,
@@ -376,7 +372,7 @@ function load(model, options::Dict; T = Float64)
         initpoint,
         timing,
         maxit,
-        datasparsity,
+        dense_condition,
         model,
     )
 
@@ -644,12 +640,12 @@ function setup_solver(solver::MySolver{T}, halpha::Halpha) where {T}
     end
     if solver.kit == 1 && solver.preconditioner in (1, 4)
         buffers = cg_assembly!(halpha, T, ncon, sum(length, halpha.Umat))
-        init_AAAATtau!(halpha, solver.model, T)
+        init_AAAATtau!(halpha, solver.workspace, T)
         # Placeholder factors are replaced before the first CG application.
         halpha.cholS = Cholesky(buffers[2], 'U', 0)
-        halpha.cg_preconditioner = make_preconditioner(halpha, solver.model)
+        halpha.cg_preconditioner = make_preconditioner(halpha, solver.workspace)
         if solver.erank == 1 && solver.preconditioner == 1
-            cg_rank_one!(halpha, solver.model)
+            cg_rank_one!(halpha, solver.workspace)
         end
     end
 end
@@ -802,7 +798,7 @@ end
 
 struct MyA{T,M}
     W::LRO.ShapedConeVector{T,FactoredMatrix{T}}
-    model::M
+    model::M # `LRO.ModelWorkspace`
     to::TimerOutputs.TimerOutput
 end
 
@@ -858,7 +854,7 @@ function Prec_for_CG_beta(solver::MySolver{T}, halpha) where {T}
         if LRO.num_scalars(solver.model) > 0
             tmp = zeros(eltype(halpha.AAAATtau_diag), nvar, nvar)
             LRO.add_schur_complement!(
-                solver.model,
+                solver.workspace,
                 solver.X[LRO.ScalarIndex] .* solver.S_lin_inv,
                 LRO.ScalarIndex,
                 tmp,
@@ -893,10 +889,10 @@ end
 # The pattern of A_j*u is independent of u. Cache its sparse rows and the
 # contraction that fills their nonzeros, avoiding sparse assembly each iteration.
 
-function RankOneBlock(model, i)
-    J = model.jprod_buffer[i.value]
-    n = Int(LRO.side_dimension(model, i))
-    nvar = Int(model.meta.ncon)
+function RankOneBlock(workspace, i)
+    J = workspace.coefficient_buffer[i.value]
+    n = Int(LRO.side_dimension(workspace, i))
+    nvar = Int(workspace.model.meta.nvar)
     entries, constraints, coefficients = findnz(J)
     rows = mod.(entries .- 1, n) .+ 1
     cols = div.(entries .- 1, n) .+ 1
@@ -915,10 +911,11 @@ function RankOneBlock(model, i)
     return RankOneBlock(AU, contraction)
 end
 
-function cg_rank_one!(halpha, model)
+function cg_rank_one!(halpha, workspace)
     blocks = halpha.cg_rank_one
     if isnothing(blocks)
-        blocks = [RankOneBlock(model, i) for i in LRO.matrix_indices(model)]
+        blocks =
+            [RankOneBlock(workspace, i) for i in LRO.matrix_indices(workspace)]
         halpha.cg_rank_one = blocks
     end
     return blocks
@@ -958,7 +955,8 @@ function cg_scaling!(U, Z, workspace, W, aamat)
 end
 
 # `AAAATtau = baseline * I + C_lin * Diagonal(X_lin ./ S_lin) * C_lin'` where
-# `C_lin` is the Jacobian of the scalar constraints. When each scalar
+# `C_lin` is, up to sign, the transposed Jacobian of the scalar constraints
+# (`scalar_jacobian_transpose` of the workspace). When each scalar
 # constraint involves at most one entry of `y`, e.g., bounds as in the `vib`
 # and `tru` problems, it is diagonal and `AAAATtau` is `nothing` while
 # `AAAATtau_fact` is the `Diagonal`. Otherwise, `AAAATtau` is sparse with the
@@ -968,15 +966,15 @@ end
 # faster but not the triangular solves of each CG iteration so it does not seem
 # worth it for now. CHOLMOD only supports `Float64` so we use a dense `Matrix`
 # for other types.
-function init_AAAATtau!(halpha, model, ::Type{T}) where {T}
+function init_AAAATtau!(halpha, workspace, ::Type{T}) where {T}
     if halpha.AAAATtau isa AbstractMatrix{T} ||
        (isnothing(halpha.AAAATtau) && halpha.AAAATtau_fact isa Diagonal{T})
         return
     end
-    C = LRO.jac(model.model, LRO.ScalarIndex)
+    C = workspace.scalar_jacobian_transpose
     if all(k -> length(nzrange(C, k)) <= 1, axes(C, 2))
         halpha.AAAATtau = nothing
-        halpha.AAAATtau_fact = Diagonal(zeros(T, model.meta.ncon))
+        halpha.AAAATtau_fact = Diagonal(zeros(T, workspace.model.meta.nvar))
         return
     end
     # The values are positive so no entry of the pattern cancels out
@@ -999,7 +997,7 @@ function _cholesky!(F::Cholesky, H::Matrix)
 end
 
 function fill_AAAATtau!(halpha, solver, baseline)
-    C = LRO.jac(solver.model.model, LRO.ScalarIndex)
+    C = LRO.jac(solver.model, LRO.ScalarIndex)
     rows, values = rowvals(C), nonzeros(C)
     X = solver.X[LRO.ScalarIndex]
     H = halpha.AAAATtau
@@ -1054,7 +1052,7 @@ function Prec_for_CG_tilS_prep(solver::MySolver{T}, halpha) where {T}
     @timeit solver.to "prec" begin
         nvar = solver.model.meta.ncon
 
-        init_AAAATtau!(halpha, solver.model, T)
+        init_AAAATtau!(halpha, solver.workspace, T)
         baseline = zero(T)
         sizeS = sum(length, halpha.Umat; init = 0)
 
@@ -1092,7 +1090,7 @@ function Prec_for_CG_tilS_prep(solver::MySolver{T}, halpha) where {T}
                     mul!(
                         view(t, :, Int(lbt):Int(lbt+k*n-1)),
                         _native_sparse_indices(
-                            solver.model.jprod_buffer[ilmi],
+                            solver.workspace.coefficient_buffer[ilmi],
                         )',
                         TT,
                     )
@@ -1146,9 +1144,9 @@ function MyM(
     )
 end
 
-function make_preconditioner(halpha::Halpha{T,M,F}, model::M) where {T,M,F}
+function make_preconditioner(halpha::Halpha{T,M,F}, workspace::M) where {T,M,F}
     return MyM{T,M,F,Cholesky{T,Matrix{T}}}(
-        model,
+        workspace,
         halpha.AAAATtau_fact,
         halpha.Umat,
         halpha.Z,
@@ -1191,7 +1189,7 @@ function MyM{T,M,F,C}(
             workspace.yy,
         )
     end
-    nvar = model.meta.ncon
+    nvar = model.model.meta.nvar
     sizeS = sum(length, Umat; init = 0)
     return MyM{T,M,F,C}(
         model,
@@ -1214,7 +1212,7 @@ function prec_alpha_S!(solver::MySolver{T}, halpha, weights) where {T}
     @timeit solver.to "prec3" begin
         sizeS = sum(length, halpha.Umat; init = 0)
         t, S, _ = cg_assembly!(halpha, T, solver.model.meta.ncon, sizeS)
-        blocks = cg_rank_one!(halpha, solver.model)
+        blocks = cg_rank_one!(halpha, solver.workspace)
         offset = 0
         for i in LRO.matrix_indices(solver.model)
             n = size(halpha.Z[i.value], 1)
@@ -1239,7 +1237,8 @@ function (t::MyM)(Mx::Vector{T}, x::Vector{T}) where {T}
     offset = 0
     for mat_idx in LRO.matrix_indices(t.model)
         i = mat_idx.value
-        y22 = LRO.unsafe_jtprod(t.model, t.AAAAinvx, mat_idx)
+        # The signs of the native Jacobian and its adjoint below cancel.
+        y22 = LRO.unsafe_jprod(t.model, t.AAAAinvx, mat_idx)
         # U is thin: preserve the cheaper right-first multiplication order.
         mul!(t.AyU[i], y22, t.Umat[i])
         mul!(t.chunk[i], t.Z[i]', t.AyU[i])
@@ -1262,7 +1261,7 @@ function (t::MyM)(Mx::Vector{T}, x::Vector{T}) where {T}
             end
             offset += n
         end
-        LRO.add_jprod!(t.model, t.yy[i], t.yy2, mat_idx)
+        LRO.add_jtprod!(t.model, t.yy[i], t.yy2, mat_idx)
     end
     ldiv!(t.yyy2, t.AAAATtau_fact, t.yy2)
     @. Mx = t.AAAAinvx - t.yyy2

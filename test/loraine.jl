@@ -95,24 +95,23 @@ end
         @test MOI.get(model, MOI.ObjectiveValue()) ≈ 23 rtol = 1e-6
     end
 
-    # `datasparsity` is only given to `solve!`, after the Schur buffer was
-    # built by the constructor
-    @testset "datasparsity" begin
-        for datasparsity in (0, 8, 10^6)
+    # The `"dense_condition"` option is consumed by `LRO.Optimizer` which gives
+    # it to the constructor of Loraine's solver, building its Schur workspace
+    @testset "dense_condition" begin
+        for dense in (false, true)
+            condition = _ -> dense
             model = Loraine.loraine(
                 THETA1,
-                Dict("verb" => 0, "datasparsity" => datasparsity),
+                Dict("verb" => 0, "dense_condition" => condition),
             )
             @test MOI.get(model, MOI.ObjectiveValue()) ≈ 23 rtol = 1e-6
             # `model` is a `LazyBridgeOptimizer` of a `CachingOptimizer`
             solver = model.model.optimizer.solver.solver
-            @test solver.datasparsity == datasparsity
-            component = only(solver.model.schur_buffer[3])
-            # LRO chooses its dense boundary with a cost model. Check that
-            # the requested option rebuilt the same workspace as fresh setup.
+            component = only(solver.workspace.schur_buffer[3])
+            @test all(iszero, component.last_dense) == !dense
             fresh = Loraine.LRO.buffer_for_schur_complement(
-                solver.model.model,
-                datasparsity,
+                solver.workspace.model,
+                condition,
             )
             expected = only(fresh[3])
             @test component.last_dense == expected.last_dense

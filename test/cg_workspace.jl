@@ -10,7 +10,7 @@ function check_application(op, P, x)
     if eltype(x) == Float64
         # Mixed sparse/dense buffers currently box MatrixIndex during dispatch.
         # Bound that fixed overhead while forbidding matrix/vector temporaries.
-        allowance = isconcretetype(eltype(op.model.jtprod_buffer)) ? 0 : 128
+        allowance = isconcretetype(eltype(op.model.jprod_buffer)) ? 0 : 128
         @test (@allocated op(out, x)) <= allowance
     end
     for rhs in (-x, zero(x), 2x, x)
@@ -30,7 +30,7 @@ function check_workspace(::Type{T}, dims, rank) where {T}
         SparseMatrixCSC{T,Int64}(spzeros(T, n, 0)),
         Int64.(dims),
     )
-    model = LRO.BufferedDualModel(model, 1)
+    model = LRO.ModelWorkspace(LRO.primal_model(model))
     U = [randn(rng, T, d, rank) / 10 for d in dims]
     Z = [Matrix{T}(I, d, d) + ones(T, d, d) / d for d in dims]
     workspace = nothing
@@ -39,7 +39,7 @@ function check_workspace(::Type{T}, dims, rank) where {T}
         D = Diagonal(T[2, 3, 4] .* (zero_block ? 2 : 1))
         V = hcat(
             [
-                Matrix(model.jprod_buffer[i])' * kron(U[i], Z[i]) for
+                Matrix(model.coefficient_buffer[i])' * kron(U[i], Z[i]) for
                 i in eachindex(dims)
             ]...,
         )
@@ -75,7 +75,10 @@ function check_rank_one_preparation(dims)
     solver, halpha = Loraine.Solvers.load(model, Dict("verb" => 0))
     solver.to = Loraine.Solvers.TimerOutput()
     # Match the Int64 Jacobian indices seen in the 32-bit CI failure.
-    @test all(J -> eltype(rowvals(J)) == Int64, solver.model.jprod_buffer)
+    @test all(
+        J -> eltype(rowvals(J)) == Int64,
+        solver.workspace.coefficient_buffer,
+    )
     matrices = [Matrix{Float64}(I, d, d) for d in dims]
     solver.W = LRO.ShapedConeVector(
         Float64[],
@@ -86,7 +89,7 @@ function check_rank_one_preparation(dims)
     D = spdiagm([2.0, 3.0, 4.0])
     V = hcat(
         [
-            Matrix(solver.model.jprod_buffer[i])' *
+            Matrix(solver.workspace.coefficient_buffer[i])' *
             kron(halpha.Umat[i], halpha.Z[i]) for i in eachindex(dims)
         ]...,
     )
@@ -132,7 +135,7 @@ end
             SparseMatrixCSC{T,Int64}(spzeros(T, nvar, 0)),
             Int64[n],
         )
-        buffered = LRO.BufferedDualModel(model, 1)
+        buffered = LRO.ModelWorkspace(LRO.primal_model(model))
         block = Loraine.Solvers.RankOneBlock(buffered, LRO.MatrixIndex(1))
         @test eltype(rowvals(block.AU)) == Int
         @test eltype(rowvals(block.contraction)) == Int
@@ -145,7 +148,7 @@ end
             weights = pass == 2 ? zeros(T, nvar) : T[1, 2, 3, 4]
             expected =
                 -Diagonal(weights) *
-                Matrix(buffered.jprod_buffer[1])' *
+                Matrix(buffered.coefficient_buffer[1])' *
                 kron(U, Z)
             t = zeros(T, nvar, n)
             @test Loraine.Solvers.rank_one_product!(t, block, U, Z, weights) ===
@@ -307,7 +310,7 @@ end
             end
             V = hcat(
                 [
-                    Matrix(solver.model.jprod_buffer[i])' *
+                    Matrix(solver.workspace.coefficient_buffer[i])' *
                     kron(halpha.Umat[i], halpha.Z[i]) for
                     i in eachindex(dims)
                 ]...,
@@ -335,7 +338,8 @@ end
             @test Matrix(halpha.cholS) ≈ expected
             @test all(a === b for (a, b) in zip(buffers, halpha.cg_assembly))
             @test halpha.cholS.factors === buffers[2]
-            application = @inferred LS.make_preconditioner(halpha, solver.model)
+            application =
+                @inferred LS.make_preconditioner(halpha, solver.workspace)
             @test application === halpha.cg_preconditioner
             @test application.AAAATtau_fact === halpha.AAAATtau_fact
             @test application.cholS === halpha.cholS
