@@ -21,7 +21,7 @@ end
 function check_workspace(::Type{T}, dims, rank) where {T}
     rng = MersenneTwister(17)
     n = 3
-    A = [sparse([mod1(j, d)], [mod1(j, d)], T[j], d, d) for d in dims, j = 1:n]
+    A = [sparse([mod1(j, d)], [mod1(j, d)], T[j], d, d) for d in dims, j in 1:n]
     model = LRO.Model(
         [spzeros(T, d, d) for d in dims],
         A,
@@ -38,7 +38,10 @@ function check_workspace(::Type{T}, dims, rank) where {T}
         zero_block && fill!(U[2], zero(T))
         D = Diagonal(T[2, 3, 4] .* (zero_block ? 2 : 1))
         V = hcat(
-            [Matrix(model.jprod_buffer[i])' * kron(U[i], Z[i]) for i in eachindex(dims)]...,
+            [
+                Matrix(model.jprod_buffer[i])' * kron(U[i], Z[i]) for
+                i in eachindex(dims)
+            ]...,
         )
         P = D + V * V'
         S = cholesky(Symmetric(I + V' * (D \ V)))
@@ -57,7 +60,10 @@ end
 function check_rank_one_preparation(dims)
     rng = MersenneTwister(23)
     nvar = 3
-    A = [sparse([mod1(j, d)], [mod1(j, d)], [Float64(j)], d, d) for d in dims, j = 1:nvar]
+    A = [
+        sparse([mod1(j, d)], [mod1(j, d)], [Float64(j)], d, d) for
+        d in dims, j in 1:nvar
+    ]
     model = LRO.Model(
         [spzeros(d, d) for d in dims],
         A,
@@ -80,15 +86,16 @@ function check_rank_one_preparation(dims)
     D = spdiagm([2.0, 3.0, 4.0])
     V = hcat(
         [
-            Matrix(solver.model.jprod_buffer[i])' * kron(halpha.Umat[i], halpha.Z[i])
-            for i in eachindex(dims)
+            Matrix(solver.model.jprod_buffer[i])' *
+            kron(halpha.Umat[i], halpha.Z[i]) for i in eachindex(dims)
         ]...,
     )
     S = Loraine.Solvers.prec_alpha_S!(solver, halpha, diag(D))
     @test S ≈ V' * Matrix(D)^2 * V
 end
-preparation_allocations(solver, halpha) =
+function preparation_allocations(solver, halpha)
     @allocated Loraine.Solvers.Prec_for_CG_tilS_prep(solver, halpha)
+end
 
 @testset "Rank-one preconditioner preparation" begin
     for dims in ([3], [3, 4, 1])
@@ -96,15 +103,22 @@ preparation_allocations(solver, halpha) =
     end
 end
 
-rank_one_allocations(t, block, U, Z, weights) =
+function rank_one_allocations(t, block, U, Z, weights)
     @allocated Loraine.Solvers.rank_one_product!(t, block, U, Z, weights)
+end
 
 @testset "Rank-one sparse contraction reuses its pattern" begin
     rng = MersenneTwister(31)
     for T in (Float32, Float64), n in (1, 3, 20), empty in (false, true)
         nvar = 4
         A = [
-            sparse(mod1.([1, 1, 3, 3], n), mod1.([1, 3, 1, 3], n), T[j, -j, 2j, j], n, n) for _ = 1:1, j = 1:nvar
+            sparse(
+                mod1.([1, 1, 3, 3], n),
+                mod1.([1, 3, 1, 3], n),
+                T[j, -j, 2j, j],
+                n,
+                n,
+            ) for _ in 1:1, j in 1:nvar
         ]
         fill!(nonzeros(A[1, end]), zero(T))
         empty && foreach(a -> fill!(nonzeros(a), zero(T)), A)
@@ -125,33 +139,44 @@ rank_one_allocations(t, block, U, Z, weights) =
         rows, columns = copy(rowvals(block.AU)), copy(block.AU.colptr)
         storage = nonzeros(block.AU)
         contraction = copy(block.contraction)
-        for pass = 1:3
+        for pass in 1:3
             U = pass == 1 ? ones(T, n, 1) : randn(rng, T, n, 1)
             Z = randn(rng, T, n, n)
             weights = pass == 2 ? zeros(T, nvar) : T[1, 2, 3, 4]
-            expected = -Diagonal(weights) * Matrix(buffered.jprod_buffer[1])' * kron(U, Z)
+            expected =
+                -Diagonal(weights) *
+                Matrix(buffered.jprod_buffer[1])' *
+                kron(U, Z)
             t = zeros(T, nvar, n)
-            @test Loraine.Solvers.rank_one_product!(t, block, U, Z, weights) === t
+            @test Loraine.Solvers.rank_one_product!(t, block, U, Z, weights) ===
+                  t
             @test t ≈ expected
             @test rank_one_allocations(t, block, U, Z, weights) == 0
             @test nonzeros(block.AU) === storage
             @test rowvals(block.AU) == rows
             @test block.AU.colptr == columns
             @test block.contraction == contraction
-            @test all(j -> LRO.jac(model, j, LRO.MatrixIndex(1)) == original[1, j], 1:nvar)
+            @test all(
+                j -> LRO.jac(model, j, LRO.MatrixIndex(1)) == original[1, j],
+                1:nvar,
+            )
         end
     end
 end
 
 @testset "CG preconditioner workspace" begin
-    for T in (Float32, Float64), dims in ([3, 4, 1], [20, 40, 1]), rank in (1, 2)
+    for T in (Float32, Float64),
+        dims in ([3, 4, 1], [20, 40, 1]),
+        rank in (1, 2)
+
         @testset "$T dims=$dims rank=$rank" begin
             check_workspace(T, dims, rank)
         end
     end
 end
-scaling_allocations(U, Z, ws, W, aamat) =
+function scaling_allocations(U, Z, ws, W, aamat)
     @allocated Loraine.Solvers.cg_scaling!(U, Z, ws, W, aamat)
+end
 
 @testset "CG scaling reuses buffers and matches spectral reconstruction" begin
     rng = MersenneTwister(29)
@@ -178,7 +203,9 @@ scaling_allocations(U, Z, ws, W, aamat) =
             else
                 (minimum(small) + sum(small) / length(small)) / 2 - 1e-14
             end
-            Uref = F.vectors[:, (n-k+1):n] * Diagonal(sqrt.(F.values[(n-k+1):n] .- tau))
+            Uref =
+                F.vectors[:, (n-k+1):n] *
+                Diagonal(sqrt.(F.values[(n-k+1):n] .- tau))
             W0 = F.vectors * Diagonal(vcat(small, fill(tau, k))) * F.vectors'
             expected = 2W0 + Uref * Uref'
             actual_tau = Loraine.Solvers.cg_scaling!(U, Z, ws, W, aamat)
@@ -195,7 +222,10 @@ end
 
 @testset "Preconditioner assembly reuses setup storage" begin
     LS = Loraine.Solvers
-    for T in (Float64, Float32), rank in (1, 2), scalars in (:none, :bounds, :general)
+    for T in (Float64, Float32),
+        rank in (1, 2),
+        scalars in (:none, :bounds, :general)
+
         dims = [3, 4]
         nvar = 3
         C_lin = if scalars == :none
@@ -205,7 +235,10 @@ end
         else
             sparse(Int64[1, 2, 2, 3], Int64[1, 1, 2, 2], T[1, 2, 1, 3], nvar, 2)
         end
-        A = [sparse([mod1(j, d)], [mod1(j, d)], [T(j)], d, d) for d in dims, j = 1:nvar]
+        A = [
+            sparse([mod1(j, d)], [mod1(j, d)], [T(j)], d, d) for
+            d in dims, j in 1:nvar
+        ]
         model = LRO.Model(
             [spdiagm(ones(T, d)) for d in dims],
             A,
@@ -230,12 +263,16 @@ end
         solver.y_buffer .= 1:nvar
         rhs = copy(solver.y_buffer)
         buffers = halpha.cg_assembly
-        @test (@inferred LS.cg_assembly!(halpha, T, nvar, sum(length, halpha.Umat))) ===
-              buffers
+        @test (@inferred LS.cg_assembly!(
+            halpha,
+            T,
+            nvar,
+            sum(length, halpha.Umat),
+        )) === buffers
         rank_one_blocks = halpha.cg_rank_one
         U, Z = copy(halpha.Umat), copy(halpha.Z)
         base = nothing
-        for pass = 1:2
+        for pass in 1:2
             LS.Prec_for_CG_tilS_prep(solver, halpha)
             # `AAAATtau` is `C_lin * Diagonal(X_lin ./ S_lin) * C_lin'` up to
             # a multiple of the identity
@@ -265,12 +302,14 @@ end
                 @test isnothing(halpha.AAAATtau)
                 @test halpha.AAAATtau_fact isa Diagonal
                 D = halpha.AAAATtau_fact
-                @test Matrix(D) - expected_base ≈ (D[1, 1] - expected_base[1, 1]) * I
+                @test Matrix(D) - expected_base ≈
+                      (D[1, 1] - expected_base[1, 1]) * I
             end
             V = hcat(
                 [
                     Matrix(solver.model.jprod_buffer[i])' *
-                    kron(halpha.Umat[i], halpha.Z[i]) for i in eachindex(dims)
+                    kron(halpha.Umat[i], halpha.Z[i]) for
+                    i in eachindex(dims)
                 ]...,
             )
             factor = if scalars == :general && rank == 1
@@ -335,7 +374,9 @@ end
     end
 end
 
-factor_allocations(halpha, S) = @allocated Loraine.Solvers.factor_preconditioner!(halpha, S)
+function factor_allocations(halpha, S)
+    @allocated Loraine.Solvers.factor_preconditioner!(halpha, S)
+end
 
 @testset "Preconditioner factor wrapper follows its buffer" begin
     LS = Loraine.Solvers
@@ -367,7 +408,10 @@ factor_allocations(halpha, S) = @allocated Loraine.Solvers.factor_preconditioner
         @test halpha.cholS.factors === S
         @test Matrix(halpha.cholS) ≈ Matrix(Diagonal(T[2, 3, 4]))
         factor = halpha.cholS
-        @test_throws PosDefException LS.factor_preconditioner!(halpha, -Matrix{T}(I, 2, 2))
+        @test_throws PosDefException LS.factor_preconditioner!(
+            halpha,
+            -Matrix{T}(I, 2, 2),
+        )
         @test halpha.cholS === factor
     end
 end
@@ -388,7 +432,10 @@ end
     JuMP.set_attribute(model, "kit", 1)
     JuMP.@variable(model, y[1:3])
     JuMP.@variable(model, z >= 1)
-    JuMP.@constraint(model, [y[1] -1 -1; -1 y[2] -1; -1 -1 y[3]] in JuMP.PSDCone())
+    JuMP.@constraint(
+        model,
+        [y[1] -1 -1; -1 y[2] -1; -1 -1 y[3]] in JuMP.PSDCone()
+    )
     JuMP.@objective(model, Min, sum(y) + z)
     JuMP.optimize!(model)
     @test JuMP.termination_status(model) == JuMP.MOI.OPTIMAL
@@ -403,7 +450,7 @@ end
     @test isnothing(base)
     @test factor isa Diagonal
     storage = factor.diag
-    for _ = 1:2
+    for _ in 1:2
         cg_iteration_allocations(solver, halpha)
     end
     @test cg_iteration_allocations(solver, halpha) == 0
@@ -426,11 +473,11 @@ end
     LS.setup_solver(solver, halpha)
     LS.initial_point(solver)
     solver.tol_cg = 1e-2
-    for _ = 1:2
+    for _ in 1:2
         cg_iteration_allocations(solver, halpha)
     end
     application, factor = halpha.cg_preconditioner, halpha.cholS
-    for _ = 1:2
+    for _ in 1:2
         @test cg_iteration_allocations(solver, halpha) == 0
         @test halpha.cg_preconditioner === application
         @test halpha.cholS === factor

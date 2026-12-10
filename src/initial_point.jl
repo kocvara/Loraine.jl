@@ -1,5 +1,4 @@
 function initial_point(solver)
-
     find_initial!(solver)
 
     solver.sigma = 3
@@ -10,12 +9,10 @@ function initial_point(solver)
 
     solver.DIMACS_error = 1.0
     solver.iter = 0
-    solver.status = 0
-
+    return solver.status = 0
 end
 
 function find_initial!(solver)
-
     b2 = 1 .+ abs.(LRO.cons_constant(solver.model)')
     n = length(b2)
     solver.y .= 0
@@ -46,7 +43,7 @@ function find_initial!(solver)
         pp = zeros(n)
         p = zeros(n)
     else
-        pp = [norm(LRO.jac(solver.model, j, LRO.ScalarIndex)) for j = 1:n]
+        pp = [norm(LRO.jac(solver.model, j, LRO.ScalarIndex)) for j in 1:n]
         p = b2 ./ (1 .+ pp)
     end
     Epss = max(1.0, maximum(p, init = 0.0))
@@ -55,11 +52,13 @@ function find_initial!(solver)
     if solver.initpoint == 0
         Etaa = 1.0
     else
-        mf = max(maximum(pp, init = 0.0), norm(LRO.grad(solver.model, LRO.ScalarIndex)))
+        mf = max(
+            maximum(pp, init = 0.0),
+            norm(LRO.grad(solver.model, LRO.ScalarIndex)),
+        )
         mf = (0 + mf) ./ sqrt(LRO.num_scalars(solver.model))
         Etaa = max(1, mf)
     end
     solver.S[LRO.ScalarIndex] .= Etaa
-    solver.S_lin_inv = inv.(solver.S[LRO.ScalarIndex])
-
+    return solver.S_lin_inv = inv.(solver.S[LRO.ScalarIndex])
 end

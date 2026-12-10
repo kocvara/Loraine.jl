@@ -56,7 +56,7 @@ end
         LS.setup_solver(solver, halpha)
         LS.initial_point(solver)
         # Warm the numerical paths and timer entries before measuring.
-        for _ = 1:3
+        for _ in 1:3
             ip_step_allocations(solver, halpha)
         end
         timed || LS.TimerOutputs.disable_timer!(solver.to)
@@ -109,7 +109,8 @@ end
             @test solver.datasparsity == datasparsity
             component = only(solver.model.schur_buffer[3])
             LRO = Loraine.Solvers.LRO
-            buffered = LRO.BufferedModelForSchur(solver.model.model, datasparsity)
+            buffered =
+                LRO.BufferedModelForSchur(solver.model.model, datasparsity)
             @test component.last_dense ==
                   only(buffered.schur_buffer[3]).last_dense
         end
@@ -161,7 +162,7 @@ end
     Loraine.Solvers.initial_point(solver)
     direction = solver.dely
     workspace = solver.chol_work
-    for _ = 1:3
+    for _ in 1:3
         Loraine.Solvers.myIPstep(solver, halpha)
         @test solver.dely === direction
         @test all(isfinite, direction)
@@ -178,7 +179,7 @@ function singular_schur_solver()
     LRO = LS.LRO
     model = LRO.Model(
         [sparse(Matrix{Float64}(I, 2, 2))],
-        [spzeros(2, 2) for _ = 1:1, _ = 1:2],
+        [spzeros(2, 2) for _ in 1:1, _ in 1:2],
         zeros(2),
         SparseVector{Float64,Int64}(spzeros(0)),
         SparseMatrixCSC{Float64,Int64}(spzeros(2, 0)),
@@ -194,10 +195,12 @@ function singular_schur_solver()
     return solver, halpha
 end
 
-trial_point_allocations(solver, i) =
+function trial_point_allocations(solver, i)
     @allocated Loraine.Solvers.predictor_trial_point!(solver, i)
-iterate_update_allocations(solver, i, alpha, beta) =
+end
+function iterate_update_allocations(solver, i, alpha, beta)
     @allocated Loraine.Solvers.update_iterate!(solver, i, alpha, beta)
+end
 
 @testset "Block updates preserve the Newton formulas and storage" begin
     LS = Loraine.Solvers
@@ -212,10 +215,12 @@ iterate_update_allocations(solver, i, alpha, beta) =
     X, S = copy(solver.X[i]), copy(solver.S[i])
     delX, delS = copy(solver.delX[1]), copy(solver.delS[1])
     W = solver.W[i]
-    R = W.factor_inv * delX * delS * W.factor + W.factor' * delS * delX * W.factor_inv'
+    R =
+        W.factor_inv * delX * delS * W.factor +
+        W.factor' * delS * delX * W.factor_inv'
     expected = -R ./ (solver.D[1] .+ solver.D[1]')
     Xn, Sn, RNT = solver.Xn[1], solver.Sn[1], solver.RNT[1]
-    for _ = 1:2
+    for _ in 1:2
         LS.predictor_trial_point!(solver, 1)
         @test solver.Xn[1] ≈ X + 0.3delX
         @test solver.Sn[1] ≈ S + 0.4delS
@@ -228,7 +233,7 @@ iterate_update_allocations(solver, i, alpha, beta) =
         @test trial_point_allocations(solver, 1) == 0
     end
     Xbuffer, Sbuffer = parent(solver.X[i]), parent(solver.S[i])
-    for _ = 1:2
+    for _ in 1:2
         LS.update_iterate!(solver, 1, 0.2, 0.4)
         X += 0.2delX
         S += 0.4delS
@@ -269,7 +274,7 @@ end
         blocks = Vector{VariableRef}[]
         for d in (3, 4, 1)
             y = @variable(model, [1:d], base_name = "y_$d")
-            X = AffExpr[r == c ? y[r] : -1.0 for r = 1:d, c = 1:d]
+            X = AffExpr[r == c ? y[r] : -1.0 for r in 1:d, c in 1:d]
             @constraint(model, X in PSDCone())
             push!(blocks, y)
         end
@@ -333,7 +338,7 @@ end
             ip_step_allocations(solver, halpha)
             @test ip_step_allocations(solver, halpha) == 0
         end
-        for _ = 1:2
+        for _ in 1:2
             LS.prepare_W(solver)
             mat_idx = LS.LRO.MatrixIndex(1)
             W = solver.W[mat_idx]
@@ -341,11 +346,15 @@ end
             @test W.matrix * solver.S[mat_idx] * W.matrix ≈ solver.X[mat_idx] atol =
                 tolerance
             @test W.factor_inv * W.factor ≈ Matrix{T}(I, 3, 3) atol = tolerance
-            @test solver.Si[1] * solver.S[mat_idx] ≈ Matrix{T}(I, 3, 3) atol = tolerance
+            @test solver.Si[1] * solver.S[mat_idx] ≈ Matrix{T}(I, 3, 3) atol =
+                tolerance
             LS.myIPstep(solver, halpha)
-            @test all(a === b for (a, b) in zip(buffers, iteration_storage(solver)))
+            @test all(
+                a === b for (a, b) in zip(buffers, iteration_storage(solver))
+            )
             if kit == 1
-                @test halpha.cg_preconditioner.AAAAinvx === preconditioner.AAAAinvx
+                @test halpha.cg_preconditioner.AAAAinvx ===
+                      preconditioner.AAAAinvx
                 @test halpha.cg_preconditioner.yy === preconditioner.yy
             end
         end
@@ -444,7 +453,7 @@ end
 @testset "Scaling uses only right singular vectors" begin
     LS = Loraine.Solvers
     for n in (1, 3, 7)
-        A = [r == c ? 2.0 + r : sin(r + 2c) / 10 for r = 1:n, c = 1:n]
+        A = [r == c ? 2.0 + r : sin(r + 2c) / 10 for r in 1:n, c in 1:n]
         original = copy(A)
         gram = similar(A)
         values, V = LS.scaling_svd!(gram, A)
@@ -460,14 +469,17 @@ cone_allocations(ws, A) = @allocated Loraine.LRO.eigmin!(ws, A)
 
 @testset "Reusable LAPACK workspaces" begin
     for T in (Float32, Float64), n in (1, 3, 7)
-        A = T[r == c ? 2+r : sin(r+2c)/10 for r = 1:n, c = 1:n]
+        A = T[r == c ? 2+r : sin(r+2c)/10 for r in 1:n, c in 1:n]
         symmetric = Matrix(Symmetric(A))
         scratch = copy(symmetric)
         ws = Loraine.LRO.EigenWorkspace(scratch)
         expected = eigvals(Symmetric(symmetric))
-        for _ = 1:2
-            values, vectors =
-                Loraine.LRO.eigen!(ws, copyto!(scratch, symmetric); vectors = true)
+        for _ in 1:2
+            values, vectors = Loraine.LRO.eigen!(
+                ws,
+                copyto!(scratch, symmetric);
+                vectors = true,
+            )
             @test values ≈ expected
             @test symmetric * vectors ≈ vectors * Diagonal(values)
             values, _ = Loraine.LRO.eigen!(ws, copyto!(scratch, symmetric))

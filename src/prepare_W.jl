@@ -23,7 +23,9 @@ end
 # products in floating-point arithmetic so they are set to zero.
 function _flush_tiny!(C::Cholesky)
     F = C.factors
-    tol = eps(real(eltype(F)))^2 * maximum(i -> abs(F[i, i]), axes(F, 1); init = zero(real(eltype(F))))
+    tol =
+        eps(real(eltype(F)))^2 *
+        maximum(i -> abs(F[i, i]), axes(F, 1); init = zero(real(eltype(F))))
     for j in axes(F, 2), i in (C.uplo == 'U' ? (1:j) : (j:size(F, 1)))
         if abs(F[i, j]) < tol
             F[i, j] = zero(eltype(F))
@@ -69,7 +71,8 @@ function prepare_W_block!(solver::MySolver{T}, i) where {T}
     CCtmp = solver.kron_tmp[i]
     mul!(CCtmp, (CtmpS.L)', Ctmp.L)
     if T == Float64
-        Dtmp, V = scaling_svd!(solver.kron_tmp2[i], CCtmp, solver.eigen_workspaces[i])
+        Dtmp, V =
+            scaling_svd!(solver.kron_tmp2[i], CCtmp, solver.eigen_workspaces[i])
     else
         _, Dtmp, V = svd(CCtmp)
     end
@@ -103,16 +106,16 @@ function prepare_W_block!(solver::MySolver{T}, i) where {T}
 end
 
 function prepare_W(solver::MySolver{T}) where {T}
-
     @timeit solver.to "prepare_W" begin
-        solver.W[LRO.ScalarIndex] .= solver.X[LRO.ScalarIndex] .* solver.S_lin_inv
+        solver.W[LRO.ScalarIndex] .=
+            solver.X[LRO.ScalarIndex] .* solver.S_lin_inv
         nblocks = LRO.num_matrices(solver.model)
         if Threads.nthreads() == 1 || nblocks <= 1
-            for i = 1:nblocks
+            for i in 1:nblocks
                 prepare_W_block!(solver, i)
             end
         else
-            Threads.@threads for i = 1:nblocks
+            Threads.@threads for i in 1:nblocks
                 prepare_W_block!(solver, i)
             end
         end
@@ -121,5 +124,4 @@ function prepare_W(solver::MySolver{T}) where {T}
     solver.Si_lin .= inv.(solver.S[LRO.ScalarIndex])
 
     return solver.D, solver.W, solver.Si, solver.DDsi, solver.Si_lin
-
 end

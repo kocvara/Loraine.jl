@@ -49,7 +49,8 @@ function read_reference()
         else
             parse(Float64, cells[5])
         end
-        ref[name] = (m = parse(Int, cells[3]), n = parse(Int, cells[4]), opt = opt)
+        ref[name] =
+            (m = parse(Int, cells[3]), n = parse(Int, cells[4]), opt = opt)
     end
     return ref
 end
@@ -103,8 +104,15 @@ function start_worker()
     return pid, ospid
 end
 
-launch(pid, path, kit, timeout) =
-    remotecall((p, k, t) -> Main.solve_problem(p, k, t), pid, path, kit, timeout)
+function launch(pid, path, kit, timeout)
+    return remotecall(
+        (p, k, t) -> Main.solve_problem(p, k, t),
+        pid,
+        path,
+        kit,
+        timeout,
+    )
+end
 
 # Solve with a wall-clock cap. `isready` on a *remote* Future blocks while the
 # worker is busy (it has to query the worker), so we instead let an async task
@@ -233,5 +241,5 @@ function bench(
         end
     end
     rmprocs(pid)
-    println("\nWrote ", out)
+    return println("\nWrote ", out)
 end

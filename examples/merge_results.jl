@@ -23,7 +23,7 @@ function load(path)
     best = combine(groupby(df, :problem)) do sub
         fin = findall(x -> !ismissing(x) && isfinite(x), sub.solve_time_s)
         i = isempty(fin) ? 1 : fin[argmin(sub.solve_time_s[fin])]
-        sub[i, :]
+        return sub[i, :]
     end
     return best, label
 end
@@ -116,7 +116,7 @@ function merge(baseline = ARGS[1], comparison = ARGS[2])
     tot_comp = sum(both.t_comp)
     geo = isempty(both.speedup) ? NaN : exp(sum(log, both.speedup) / nrow(both))
     println()
-    println(
+    return println(
         "**",
         nrow(both),
         " problems solved by both** — total time: ",

@@ -16,13 +16,22 @@ function solve_cg(solver, A, h, M)
     max_iter = Int64(10000)
     direction = solver.dely
     fill!(direction, 0)
-    exit_code, num_iters =
-        cg!(A, h, direction; tol, maxIter = max_iter, precon = M, data = solver.cg_data)
+    exit_code, num_iters = cg!(
+        A,
+        h,
+        direction;
+        tol,
+        maxIter = max_iter,
+        precon = M,
+        data = solver.cg_data,
+    )
     if exit_code < 0
         # The SMW preconditioner can lose positivity through cancellation.
         # Retry the original system instead of using a failed CG direction.
         if solver.verb > 0
-            println("Preconditioned CG failed, retrying without preconditioning")
+            println(
+                "Preconditioned CG failed, retrying without preconditioning",
+            )
         end
         fill!(direction, 0)
         exit_code, retry_iters = cg!(
@@ -45,17 +54,22 @@ function solve_cg(solver, A, h, M)
 end
 
 function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
-
     solver.predict = true
     NLPModels.cons!(solver.model, solver.X, solver.Rp)
     LinearAlgebra.rmul!(solver.Rp, -1)
 
     for mat_idx in LRO.matrix_indices(solver.model)
-        solver.Rd[mat_idx] .= LRO.unsafe_dual_cons(solver.model, solver.y, mat_idx)
+        solver.Rd[mat_idx] .=
+            LRO.unsafe_dual_cons(solver.model, solver.y, mat_idx)
     end
 
     if LRO.num_scalars(solver.model) > 0
-        LRO.dual_cons!(solver.model, solver.y, solver.Rd[LRO.ScalarIndex], LRO.ScalarIndex)
+        LRO.dual_cons!(
+            solver.model,
+            solver.y,
+            solver.Rd[LRO.ScalarIndex],
+            LRO.ScalarIndex,
+        )
     end
     solver.Rd .-= solver.S
 
@@ -118,7 +132,8 @@ function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
             while true
                 solver.BBBB .= solver.BBBB .+ 1e-4 .* I(size(solver.BBBB, 1))
                 copyto!(solver.chol_work, solver.BBBB)
-                chol = cholesky!(Hermitian(solver.chol_work, uplo); check = false)
+                chol =
+                    cholesky!(Hermitian(solver.chol_work, uplo); check = false)
                 issuccess(chol) && break
                 icount += 1
                 if icount > 1000
@@ -155,7 +170,7 @@ function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
     end
 
     # @timeit solver.to "find step predictor" begin
-    find_step(solver)
+    return find_step(solver)
     # end
 
 end
@@ -206,8 +221,8 @@ function corrector(solver::MySolver{T}, halpha) where {T}
     X = solver.sol_buffer
     if LRO.num_scalars(solver.model) > 0
         X[LRO.ScalarIndex] .=
-            solver.X[LRO.ScalarIndex] .* solver.Si_lin .* solver.Rd[LRO.ScalarIndex] .+
-            solver.X[LRO.ScalarIndex] .+ (
+            solver.X[LRO.ScalarIndex] .* solver.Si_lin .*
+            solver.Rd[LRO.ScalarIndex] .+ solver.X[LRO.ScalarIndex] .+ (
                 (solver.delX_lin .* solver.delS_lin) .* solver.Si_lin .-
                 (solver.sigma * solver.mu) .* solver.Si_lin
             )
@@ -298,7 +313,11 @@ struct ScaledDirection{T,M}
     tmp::Matrix{T}
 end
 
-function LinearAlgebra.mul!(w::AbstractVector, A::ScaledDirection, v::AbstractVector)
+function LinearAlgebra.mul!(
+    w::AbstractVector,
+    A::ScaledDirection,
+    v::AbstractVector,
+)
     u = view(A.tmp, :, 1)
     t = view(A.tmp, :, 2)
     u .= A.d .* v
@@ -330,7 +349,13 @@ function find_step(solver::MySolver{T}) where {T}
                 else
                     # delX = symmetrize((σμ) Si - X - Ξ + W.factor RNT W.factor')
                     K2 = rhs_scratch
-                    my_kron!(K2, W.factor, W.factor, solver.RNT[i], solver.kron_tmp2[i])
+                    my_kron!(
+                        K2,
+                        W.factor,
+                        W.factor,
+                        solver.RNT[i],
+                        solver.kron_tmp2[i],
+                    )
                     sm = solver.sigma * solver.mu
                     Ξ .= sm .* solver.Si[i] .- solver.X[mat_idx] .- Ξ .+ K2
                     solver.delX[i] .= (Ξ .+ Ξ') ./ 2
@@ -338,13 +363,25 @@ function find_step(solver::MySolver{T}) where {T}
 
                 # determining steplength to stay feasible
                 tmp = solver.step_tmp[i]
-                delXb = ScaledDirection(solver.DDsi[i], W.factor_inv, solver.delX[i], tmp)
+                delXb = ScaledDirection(
+                    solver.DDsi[i],
+                    W.factor_inv,
+                    solver.delX[i],
+                    tmp,
+                )
                 mimiX = LRO.lanczos_eigmin!(solver.eigen_workspaces[i], delXb)
-                solver.alpha[i] = mimiX > -1e-6 ? T(0.99) : min(T(1), -solver.tau / mimiX)
+                solver.alpha[i] =
+                    mimiX > -1e-6 ? T(0.99) : min(T(1), -solver.tau / mimiX)
 
-                delSb = ScaledDirection(solver.DDsi[i], W.factor', solver.delS[i], tmp)
+                delSb = ScaledDirection(
+                    solver.DDsi[i],
+                    W.factor',
+                    solver.delS[i],
+                    tmp,
+                )
                 mimiS = LRO.lanczos_eigmin!(solver.eigen_workspaces[i], delSb)
-                solver.beta[i] = mimiS > -1e-6 ? T(0.99) : min(T(1), -solver.tau / mimiS)
+                solver.beta[i] =
+                    mimiS > -1e-6 ? T(0.99) : min(T(1), -solver.tau / mimiS)
             end
         end
     end
@@ -360,11 +397,11 @@ function find_step(solver::MySolver{T}) where {T}
         # solution update
         nblocks = LRO.num_matrices(solver.model)
         if Threads.nthreads() == 1 || nblocks <= 1
-            for i = 1:nblocks
+            for i in 1:nblocks
                 predictor_trial_point!(solver, i)
             end
         else
-            Threads.@threads for i = 1:nblocks
+            Threads.@threads for i in 1:nblocks
                 predictor_trial_point!(solver, i)
             end
         end
@@ -375,11 +412,11 @@ function find_step(solver::MySolver{T}) where {T}
         LinearAlgebra.axpy!(beta_step, solver.dely, solver.y)
         nblocks = LRO.num_matrices(solver.model)
         if Threads.nthreads() == 1 || nblocks <= 1
-            for i = 1:nblocks
+            for i in 1:nblocks
                 update_iterate!(solver, i, alpha_step, beta_step)
             end
         else
-            Threads.@threads for i = 1:nblocks
+            Threads.@threads for i in 1:nblocks
                 update_iterate!(solver, i, alpha_step, beta_step)
             end
         end
@@ -387,7 +424,6 @@ function find_step(solver::MySolver{T}) where {T}
 
     return
 end
-
 
 function find_step_lin(solver::MySolver{T}) where {T}
     LRO.jtprod!(solver.model, solver.dely, solver.delS_lin, LRO.ScalarIndex)
@@ -398,16 +434,23 @@ function find_step_lin(solver::MySolver{T}) where {T}
             .-solver.X[LRO.ScalarIndex] .- solver.X[LRO.ScalarIndex] .* solver.Si_lin .* solver.delS_lin
     else
         solver.delX_lin .=
-            .-solver.X[LRO.ScalarIndex] .- solver.X[LRO.ScalarIndex] .* solver.Si_lin .* solver.delS_lin .+
+            .-solver.X[LRO.ScalarIndex] .-
+            solver.X[LRO.ScalarIndex] .* solver.Si_lin .* solver.delS_lin .+
             (solver.sigma * solver.mu) .* solver.Si_lin .+ solver.RNT_lin
     end
-    mimiX_lin = minimum(t -> t[1] / t[2], zip(solver.delX_lin, solver.X[LRO.ScalarIndex]))
+    mimiX_lin = minimum(
+        t -> t[1] / t[2],
+        zip(solver.delX_lin, solver.X[LRO.ScalarIndex]),
+    )
     if mimiX_lin > -1e-6
         solver.alpha_lin = 0.99
     else
         solver.alpha_lin = min(1, -solver.tau / mimiX_lin)
     end
-    mimiS_lin = minimum(t -> t[1] / t[2], zip(solver.delS_lin, solver.S[LRO.ScalarIndex]))
+    mimiS_lin = minimum(
+        t -> t[1] / t[2],
+        zip(solver.delS_lin, solver.S[LRO.ScalarIndex]),
+    )
     if mimiS_lin > -1e-6
         solver.beta_lin = 0.99
     else
@@ -416,15 +459,20 @@ function find_step_lin(solver::MySolver{T}) where {T}
 
     if solver.predict
         # solution update
-        solver.Xn_lin .= solver.X[LRO.ScalarIndex] .+ solver.alpha_lin .* solver.delX_lin
-        solver.Sn_lin .= solver.S[LRO.ScalarIndex] .+ solver.beta_lin .* solver.delS_lin
+        solver.Xn_lin .=
+            solver.X[LRO.ScalarIndex] .+ solver.alpha_lin .* solver.delX_lin
+        solver.Sn_lin .=
+            solver.S[LRO.ScalarIndex] .+ solver.beta_lin .* solver.delS_lin
 
-        solver.RNT_lin .= .-(solver.delX_lin .* solver.delS_lin) .* solver.Si_lin
+        solver.RNT_lin .=
+            .-(solver.delX_lin .* solver.delS_lin) .* solver.Si_lin
     else
         solver.X[LRO.ScalarIndex] .+=
-            min(minimum(solver.alpha; init = one(T)), solver.alpha_lin) .* solver.delX_lin
+            min(minimum(solver.alpha; init = one(T)), solver.alpha_lin) .*
+            solver.delX_lin
         solver.S[LRO.ScalarIndex] .+=
-            min(minimum(solver.beta; init = one(T)), solver.beta_lin) .* solver.delS_lin
+            min(minimum(solver.beta; init = one(T)), solver.beta_lin) .*
+            solver.delS_lin
         solver.S_lin_inv .= inv.(solver.S[LRO.ScalarIndex])
     end
 
