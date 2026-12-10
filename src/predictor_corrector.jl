@@ -55,12 +55,14 @@ end
 
 function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
     solver.predict = true
-    NLPModels.cons!(solver.model, solver.X, solver.Rp)
-    LinearAlgebra.rmul!(solver.Rp, -1)
+    # The native Jacobian adjoint of the free-variable model is the negated
+    # cone-variable Jacobian, so this computes `Rp = b - A(X)`.
+    LRO.jtprod!(solver.workspace, solver.X, solver.Rp)
+    solver.Rp .+= LRO.cons_constant(solver.model)
 
     for mat_idx in LRO.matrix_indices(solver.model)
         solver.Rd[mat_idx] .=
-            LRO.unsafe_dual_cons(solver.model, solver.y, mat_idx)
+            LRO.unsafe_cons(solver.workspace, solver.y, mat_idx)
     end
 
     if LRO.num_scalars(solver.model) > 0
@@ -74,7 +76,7 @@ function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
     solver.Rd .-= solver.S
 
     if solver.kit == 0   # if direct solver; compute the Hessian matrix
-        LRO.schur_complement!(solver.model, solver.W, solver.BBBB)
+        LRO.schur_complement!(solver.workspace, solver.W, solver.BBBB)
     end
 
     # RHS for the Hessian equation
@@ -93,8 +95,8 @@ function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
         mul!(tmp[mat_idx], solver.kron_tmp2[i], solver.W[mat_idx])
     end
     h = solver.y_buffer
-    NLPModels.jprod!(solver.model, solver.X, tmp, h)
-    h .+= solver.Rp
+    LRO.jtprod!(solver.workspace, tmp, h)
+    h .= solver.Rp .- h
 
     # solving the linear system()
     if solver.kit == 0   # direct solver
@@ -149,12 +151,12 @@ function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
         solver.cholBBBB = chol
         ldiv!(solver.dely, solver.cholBBBB, h)
     else
-        A = MyA(solver.W, solver.model, solver.to)
+        A = MyA(solver.W, solver.workspace, solver.to)
         if solver.preconditioner == 0
             M = MyM_no(solver.to)
         elseif solver.preconditioner == 1
             Prec_for_CG_tilS_prep(solver, halpha)
-            M = make_preconditioner(halpha, solver.model)
+            M = make_preconditioner(halpha, solver.workspace)
             halpha.cg_preconditioner = M
         elseif solver.preconditioner == 2 || solver.preconditioner == 4
             Prec_for_CG_beta(solver, halpha)
@@ -244,14 +246,14 @@ function corrector(solver::MySolver{T}, halpha) where {T}
         my_kron!(X[mat_idx], W.factor, W.factor, C, solver.kron_tmp[i])
     end
     h = solver.y_buffer
-    NLPModels.jprod!(solver.model, solver.X, X, h)
-    h .+= solver.Rp
+    LRO.jtprod!(solver.workspace, X, h)
+    h .= solver.Rp .- h
 
     # solving the linear system()
     if solver.kit == 0   # direct solver
         ldiv!(solver.dely, solver.cholBBBB, h)
     else
-        A = MyA(solver.W, solver.model, solver.to)
+        A = MyA(solver.W, solver.workspace, solver.to)
         if solver.preconditioner == 0
             M = MyM_no(solver.to)
         elseif solver.preconditioner == 1
@@ -337,8 +339,8 @@ function find_step(solver::MySolver{T}) where {T}
                 # The Jacobian product has consumed the RHS; reuse its storage.
                 rhs_scratch = solver.sol_buffer[mat_idx]
                 solver.delS[i] .=
-                    solver.Rd[mat_idx] .-
-                    LRO.unsafe_jtprod(solver.model, solver.dely, mat_idx)
+                    solver.Rd[mat_idx] .+
+                    LRO.unsafe_jprod(solver.workspace, solver.dely, mat_idx)
                 # Ξ = W * delS * W.matrix'   (into kron_tmp[i], scratch kron_tmp2[i])
                 Ξ = solver.kron_tmp[i]
                 my_kron!(Ξ, W.matrix, W, solver.delS[i], solver.kron_tmp2[i])
