@@ -4,9 +4,10 @@ using MultiFloats
 
 # Threaded mul! for MultiFloat matrices
 function LinearAlgebra.mul!(
-        C::Matrix{T},
-        A::Matrix{T},
-        B::Matrix{T}) where {T <: MultiFloats.MultiFloat}
+    C::Matrix{T},
+    A::Matrix{T},
+    B::Matrix{T},
+) where {T<:MultiFloats.MultiFloat}
     m, k = size(A)
     _, n = size(B)
     fill!(C, zero(T))

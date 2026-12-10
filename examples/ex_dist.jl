@@ -33,10 +33,10 @@ end
 
 Q = example_minimum_distortion()
 @test Q ≈ [
-    0  0  0  0
-    0  4 -2 -2
-    0 -2  4 -2
-    0 -2 -2  4
+    0 0 0 0
+    0 4 -2 -2
+    0 -2 4 -2
+    0 -2 -2 4
 ] / 3 rtol = 1e-6
 
 function plot_distortion(Q)

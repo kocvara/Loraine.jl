@@ -23,7 +23,6 @@ end
 
 ###########################################################################
 
-
 # How to create a vector of sparse matrices:
 # v = SparseMatrixCSC{Float64,Int}[
 # a=sparse([3 0;0 5])

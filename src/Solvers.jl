@@ -1,6 +1,5 @@
 module Solvers
 
-
 export MySolver, solve, load, MyA, Halpha
 
 using SparseArrays
@@ -32,8 +31,12 @@ function _native_sparse_indices(A::SparseMatrixCSC{T}) where {T}
 end
 # Multiply through the dense `matrix` field so we hit BLAS instead of the
 # generic `AbstractMatrix` (getindex-based) fallback.
-Base.:*(A::FactoredMatrix, B::AbstractMatrix) = A.matrix * _native_sparse_indices(B)
-Base.:*(A::AbstractMatrix, B::FactoredMatrix) = _native_sparse_indices(A) * B.matrix
+function Base.:*(A::FactoredMatrix, B::AbstractMatrix)
+    return A.matrix * _native_sparse_indices(B)
+end
+function Base.:*(A::AbstractMatrix, B::FactoredMatrix)
+    return _native_sparse_indices(A) * B.matrix
+end
 Base.:*(A::FactoredMatrix, B::FactoredMatrix) = A.matrix * B.matrix
 function LinearAlgebra.mul!(
     C::AbstractMatrix,
@@ -173,7 +176,6 @@ mutable struct MySolver{T,M}
         datasparsity::Int64,
         model::LRO.Model{T,A},
     ) where {T,A}
-
         buffered_model = LRO.BufferedModelForSchur(model, datasparsity)
         solver = new{T,typeof(buffered_model)}()
         solver.kit = kit
@@ -247,7 +249,9 @@ end
 function Halpha(solver::MySolver{T,M}) where {T,M}
     F = Union{Nothing,Diagonal{T,Vector{T}}}
     if LRO.num_scalars(solver.model) > 0
-        factor = T == Float64 ? SparseArrays.CHOLMOD.Factor{T,Int} : Cholesky{T,Matrix{T}}
+        factor =
+            T == Float64 ? SparseArrays.CHOLMOD.Factor{T,Int} :
+            Cholesky{T,Matrix{T}}
         F = Union{F,factor}
     end
     return Halpha{T,M,F}(solver.kit)
@@ -265,11 +269,14 @@ function Solver{T}(model::LRO.Model; kws...) where {T}
     solver, halpha = load(model, options; T)
     solver.X = LRO.VectorizedSolution{T}(stats.solution, model.dim)
     solver.y = stats.multipliers
-    Solver(solver, halpha, stats)
+    return Solver(solver, halpha, stats)
 end
 
 function LRO.MOI.get(solver::Solver, ::LRO.Solution)
-    return LRO.VectorizedSolution(solver.stats.solution, solver.solver.model.model.dim)
+    return LRO.VectorizedSolution(
+        solver.stats.solution,
+        solver.solver.model.model.dim,
+    )
 end
 
 const STATUS_MAP = [
@@ -308,7 +315,6 @@ function SolverCore.solve!(
     return
 end
 
-
 include("initial_point.jl")
 include("prepare_W.jl")
 include("predictor_corrector.jl")
@@ -331,7 +337,6 @@ const DEFAULT_OPTIONS = Dict{String,Any}(
 )
 
 function load(model, options::Dict; T = Float64)
-
     kit = Int64(get(options, "kit", 0))
     tol_cg = get(options, "tol_cg", 1.0e-2)
     tol_cg_up = get(options, "tol_cg_up", 0.5)
@@ -371,7 +376,10 @@ function load(model, options::Dict; T = Float64)
     # Input parameters check
     if kit < 0 || kit > 1
         solver.kit = 0
-        @printf(" ---Parameter kit out of range, setting kit = %1d\n", solver.kit)
+        @printf(
+            " ---Parameter kit out of range, setting kit = %1d\n",
+            solver.kit
+        )
     end
     if tol_cg < tol_cg_min && kit == 1
         solver.tol_cg = tol_cg_min
@@ -382,7 +390,10 @@ function load(model, options::Dict; T = Float64)
     end
     if tol_cg_min > eDIMACS && kit == 1
         solver.tol_cg_min = eDIMACS
-        @printf(" ---Parameter tol_cg_min switched to eDIMACS = %7.1e\n", eDIMACS)
+        @printf(
+            " ---Parameter tol_cg_min switched to eDIMACS = %7.1e\n",
+            eDIMACS
+        )
     end
     if kit == 1 && (preconditioner < 0 || preconditioner > 4)
         solver.preconditioner = 1
@@ -393,7 +404,10 @@ function load(model, options::Dict; T = Float64)
     end
     if erank < 0
         solver.erank = 1
-        @printf(" ---Parameter erank negative, setting erank = %1d\n", solver.erank)
+        @printf(
+            " ---Parameter erank negative, setting erank = %1d\n",
+            solver.erank
+        )
     end
     if initpoint < 0 || initpoint > 1
         solver.initpoint = 1
@@ -423,8 +437,10 @@ function solve(solver::MySolver, halpha::Halpha)
         @printf(" LMI constraints    : %5d\n", LRO.num_matrices(solver.model))
         if LRO.num_matrices(solver.model) > 0
             @printf(" Matrix size(s)     :")
-            msizes =
-                LRO.side_dimension.(Ref(solver.model), LRO.matrix_indices(solver.model))
+            msizes = LRO.side_dimension.(
+                Ref(solver.model),
+                LRO.matrix_indices(solver.model),
+            )
             Printf.format.(Ref(stdout), Ref(Printf.Format("%6d")), msizes)
             @printf("\n")
         end
@@ -466,7 +482,6 @@ function solve(solver::MySolver, halpha::Halpha)
     initial_point(solver)
 
     while solver.status == 0
-
         t2 = time()
         myIPstep(solver, halpha)
         solver.itertime = time()-t2
@@ -491,7 +506,6 @@ function solve(solver::MySolver, halpha::Halpha)
                 end
             end
         end
-
     end
 
     solver.tottime = time() - t1
@@ -500,14 +514,15 @@ function solve(solver::MySolver, halpha::Halpha)
             @printf(" *** Total CG iterations: %8.0d \n", solver.cg_iter_tot)
         end
         if solver.status == 1
-            @printf(" *** Optimal solution found in %8.2f seconds\n", solver.tottime)
+            @printf(
+                " *** Optimal solution found in %8.2f seconds\n",
+                solver.tottime
+            )
         end
     end
-
 end
 
 function setup_solver(solver::MySolver{T}, halpha::Halpha) where {T}
-
     solver.S = similar(solver.X)
     solver.Rd = similar(solver.X)
     solver.Rp = zeros(T, solver.model.meta.ncon)
@@ -524,7 +539,11 @@ function setup_solver(solver::MySolver{T}, halpha::Halpha) where {T}
         zeros(T, LRO.num_scalars(solver.model)),
         map(LRO.matrix_indices(solver.model)) do i
             dim = LRO.side_dimension(solver.model, i)
-            FactoredMatrix(zeros(T, dim, dim), zeros(T, dim, dim), zeros(T, dim, dim))
+            return FactoredMatrix(
+                zeros(T, dim, dim),
+                zeros(T, dim, dim),
+                zeros(T, dim, dim),
+            )
         end,
     )
     solver.Si = Matrix{T}[]
@@ -598,7 +617,9 @@ function setup_solver(solver::MySolver{T}, halpha::Halpha) where {T}
             LRO.matrix_indices(solver.model),
         ) - 1
             if solver.verb > 0
-                @warn("Switching to a direct solver, erank bigger than matrix size")
+                @warn(
+                    "Switching to a direct solver, erank bigger than matrix size"
+                )
             end
             solver.kit = 0
         end
@@ -618,7 +639,6 @@ function setup_solver(solver::MySolver{T}, halpha::Halpha) where {T}
             cg_rank_one!(halpha, solver.model)
         end
     end
-
 end
 
 function myIPstep(solver::MySolver{T}, halpha::Halpha) where {T}
@@ -649,7 +669,6 @@ function myIPstep(solver::MySolver{T}, halpha::Halpha) where {T}
     @timeit solver.to "corrector" begin
         corrector(solver, halpha)
     end
-
 end
 
 function find_mu(solver)
@@ -764,7 +783,6 @@ function check_convergence(solver)
             @warn("Got NaN (stopping status = 5)")
         end
     end
-
 end
 
 ```Functions for the iterative solver follow```
@@ -786,11 +804,10 @@ struct MyM_no
 end
 
 function (t::MyM_no)(Mx::Vector{T}, x::Vector{T}) where {T}
-    copy!(Mx, x)
+    return copy!(Mx, x)
 end
 
 function Prec_for_CG_beta(solver::MySolver{T}, halpha) where {T}
-
     nlmi = LRO.num_matrices(solver.model)
     kk = solver.erank .* ones(Int64, nlmi, 1)
     nvar = solver.model.meta.ncon
@@ -850,7 +867,11 @@ end
 function cg_assembly!(halpha, ::Type{T}, nvar, sizeS) where {T}
     buffers = halpha.cg_assembly
     if isnothing(buffers) || size(buffers[1]) != (nvar, sizeS)
-        buffers = (zeros(T, nvar, sizeS), zeros(T, sizeS, sizeS), zeros(T, nvar, sizeS))
+        buffers = (
+            zeros(T, nvar, sizeS),
+            zeros(T, sizeS, sizeS),
+            zeros(T, nvar, sizeS),
+        )
         halpha.cg_assembly = buffers
     end
     return buffers
@@ -859,7 +880,6 @@ end
 # The pattern of A_j*u is independent of u. Cache its sparse rows and the
 # contraction that fills their nonzeros, avoiding sparse assembly each iteration.
 
-
 function RankOneBlock(model, i)
     J = model.jprod_buffer[i.value]
     n = Int(LRO.side_dimension(model, i))
@@ -867,7 +887,13 @@ function RankOneBlock(model, i)
     entries, constraints, coefficients = findnz(J)
     rows = mod.(entries .- 1, n) .+ 1
     cols = div.(entries .- 1, n) .+ 1
-    AU = sparse(Int.(constraints), Int.(rows), ones(eltype(J), length(entries)), nvar, n)
+    AU = sparse(
+        Int.(constraints),
+        Int.(rows),
+        ones(eltype(J), length(entries)),
+        nvar,
+        n,
+    )
     # Map each A_j[p,q] to the stored slot for (j,p) in AU.
     slots = SparseMatrixCSC{Int,Int}(AU)
     nonzeros(slots) .= eachindex(nonzeros(slots))
@@ -897,7 +923,8 @@ end
 # W = W0 + U*U', so the Cholesky factor for the preconditioner is
 # chol(2W0 + U*U') = chol(2W - U*U'). Reuse the spectral and factor buffers.
 function cg_scaling!(U, Z, workspace, W, aamat)
-    values, vectors = LRO.eigen!(workspace, copyto!(workspace.scratch, W); vectors = true)
+    values, vectors =
+        LRO.eigen!(workspace, copyto!(workspace.scratch, W); vectors = true)
     n, k = size(U)
     small = view(values, 1:(n-k))
     tau = if isempty(small)
@@ -1011,7 +1038,6 @@ function factor_preconditioner!(halpha, S)
 end
 
 function Prec_for_CG_tilS_prep(solver::MySolver{T}, halpha) where {T}
-
     @timeit solver.to "prec" begin
         nvar = solver.model.meta.ncon
 
@@ -1052,7 +1078,9 @@ function Prec_for_CG_tilS_prep(solver::MySolver{T}, halpha) where {T}
                     TT = kron(halpha.Umat[ilmi], halpha.Z[ilmi])
                     mul!(
                         view(t, :, Int(lbt):Int(lbt+k*n-1)),
-                        _native_sparse_indices(solver.model.jprod_buffer[ilmi])',
+                        _native_sparse_indices(
+                            solver.model.jprod_buffer[ilmi],
+                        )',
                         TT,
                     )
                     lbt = lbt + k*n
@@ -1069,7 +1097,8 @@ function Prec_for_CG_tilS_prep(solver::MySolver{T}, halpha) where {T}
             weights = halpha.cg_preconditioner.AAAAinvx
             preconditioner_weights!(
                 weights,
-                isnothing(halpha.AAAATtau) ? halpha.AAAATtau_fact.diag : halpha.AAAATtau,
+                isnothing(halpha.AAAATtau) ? halpha.AAAATtau_fact.diag :
+                halpha.AAAATtau,
             )
 
             S = prec_alpha_S!(solver, halpha, weights)
@@ -1081,15 +1110,19 @@ function Prec_for_CG_tilS_prep(solver::MySolver{T}, halpha) where {T}
         view(S, indices) .+= one(T)
         # The previous preconditioner is dead; its factor may share this buffer.
         factor_preconditioner!(halpha, S)
-
     end
-
 end
 
 # One workspace per predictor/corrector CG solve, reused by every application.
 
-
-function MyM(model, factor, U::Vector{Matrix{T}}, Z, chol, workspace = nothing) where {T}
+function MyM(
+    model,
+    factor,
+    U::Vector{Matrix{T}},
+    Z,
+    chol,
+    workspace = nothing,
+) where {T}
     return MyM{T,typeof(model),typeof(factor),typeof(chol)}(
         model,
         factor,
@@ -1208,10 +1241,10 @@ function (t::MyM)(Mx::Vector{T}, x::Vector{T}) where {T}
         i = mat_idx.value
         n, k = size(t.Umat[i])
         fill!(t.yy[i], zero(T))
-        for j = 1:k
+        for j in 1:k
             mul!(t.xx[i], t.Z[i], view(t.y33, (offset+1):(offset+n)))
             # Accumulate the outer product without allocating a Kronecker product.
-            for col = 1:n, row = 1:n
+            for col in 1:n, row in 1:n
                 t.yy[i][row, col] += t.xx[i][row] * t.Umat[i][col, j]
             end
             offset += n
