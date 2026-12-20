@@ -8,7 +8,8 @@ tol_cg_up       # tolerance update [0.5]
 tol_cg_min      # minimal tolerance for CG solver [1.0e-6]
 eDIMACS         # epsilon for DIMACS error stopping criterion [1.0e-5]
 preconditioner  # 0...no; 1...H_alpha; 2...H_beta; 4...hybrid [1]
-erank           # estimated rank [1]
+erank           # estimated rank, or a vector with one rank per matrix [1]
+erank_tol       # if positive, choose the rank of each matrix, with erank as maximum [0.0]
 aamat           # 0..A^TA; 1..diag(A^TA); 2..identity [2]
 verb            # 2..full output; 1..short output; 0..no output [1]
 initpoint       # 0..Loraine heuristics, 1..SDPT3-like heuristics [0]
@@ -38,6 +39,12 @@ matrix are chosen with the `"dense_condition"` option of
 - `erank` (only used when `kit = 1` and `preconditioner > 0`)
     - if you are not sure what the actual rank of the solution is, **always choose** `erank = 1`; with inreasing value of `erank`, the complexity of the preconditioner grows and the whole code could be slower, despite needing fewer CG iterations
     - only if you are sure about the rank of the solution, set `erank` to this value (but you should always compare it to `erank = 1`)
+
+    - for problems with several matrices of different ranks, such as moment relaxations with localizing matrices, `erank` can be a vector with one rank per matrix, in the order of the matrix sizes printed by Loraine, e.g. `[1, 0, 3]`. A rank of 0 leaves a matrix out of the low-rank part of the preconditioner
+
+- `erank_tol` (only used when `kit = 1` and `preconditioner` is 1, or 4 after its switch to 1)
+    - if positive, the rank used for each matrix is, at each iteration, the number of eigenvalues of its scaling matrix larger than `erank_tol` times the smallest one, but at most `erank`; `100` is a reasonable value
+    - the preconditioner factorizes a matrix of order `sum(n_i * rank_i)`, where `n_i` are the matrix sizes; if this exceeds the number of variables, the direct solver is cheaper, so do not set `erank` too large
 
 - `timing` is not used when Loraine is called from JuMP
 

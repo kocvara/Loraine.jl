@@ -489,4 +489,138 @@ end
     end
 end
 
+function two_block_solver(T; kws...)
+    rng = MersenneTwister(31)
+    dims, nvar = [5, 3], 4
+    A = [
+        SparseMatrixCSC{T,Int64}(sparse(Symmetric(randn(rng, T, d, d)))) for
+        d in dims, _ in 1:nvar
+    ]
+    model = LRO.DualModel(
+        [SparseMatrixCSC{T,Int64}(spdiagm(ones(T, d))) for d in dims],
+        A,
+        ones(T, nvar),
+        SparseVector{T,Int64}(sparsevec(ones(T, 2))),
+        sparse(Int64[1, 3], Int64[1, 2], T[1, 2], nvar, 2),
+        Int64.(dims),
+    )
+    state = Loraine.Solvers.Solver{T}(
+        model;
+        kit = 1,
+        verb = 0,
+        initpoint = 1,
+        kws...,
+    )
+    solver, halpha = state.solver, state.halpha
+    solver.to = Loraine.Solvers.TimerOutput()
+    Loraine.Solvers.setup_solver(solver, halpha)
+    Loraine.Solvers.initial_point(solver)
+    return solver, halpha
+end
+
+# Scaling matrices whose eigenvalues are the square roots of `spectra`.
+function set_scaling!(solver, spectra)
+    for (idx, spectrum) in zip(LRO.matrix_indices(solver.model), spectra)
+        solver.X[idx] .= Diagonal(spectrum)
+        solver.S[idx] .= Matrix(I, length(spectrum), length(spectrum))
+    end
+    return Loraine.Solvers.prepare_W(solver)
+end
+
+function check_block_ranks(solver, halpha, ranks)
+    LS = Loraine.Solvers
+    LS.Prec_for_CG_tilS_prep(solver, halpha)
+    @test size.(halpha.Umat, 2) == ranks
+    P = Matrix(halpha.AAAATtau_fact)
+    for i in eachindex(ranks)
+        V =
+            Matrix(solver.workspace.coefficient_buffer[i])' *
+            kron(halpha.Umat[i], halpha.Z[i])
+        P += V * V'
+    end
+    op = LS.make_preconditioner(halpha, solver.workspace)
+    @test op === halpha.cg_preconditioner
+    check_application(op, P, eltype(P)[1, -2, 3, 1])
+    return
+end
+
+@testset "Preconditioner with one rank per matrix" begin
+    spectra = ([1, 2, 3, 100, 400], [1, 2, 100])
+    for T in (Float64, Float32),
+        (erank, ranks) in (
+            (2, [2, 2]),
+            (3, [3, 3]),
+            ([1, 1], [1, 1]),
+            ([2, 0], [2, 0]),
+            ([0, 1], [0, 1]),
+            ([0, 0], [0, 0]),
+            ([1, 9], [1, 3]),
+        )
+
+        @testset "$T erank=$erank" begin
+            solver, halpha = two_block_solver(T; erank)
+            @test solver.kit == 1
+            set_scaling!(solver, spectra)
+            check_block_ranks(solver, halpha, ranks)
+        end
+    end
+    @test_throws DimensionMismatch two_block_solver(Float64; erank = [1, 2, 3])
+    @test two_block_solver(Float64; erank = [4, 2])[1].kit == 0
+    @test two_block_solver(Float64; erank = [4, 1])[1].kit == 1
+end
+
+@testset "Rank chosen from the scaling matrices" begin
+    for T in (Float64, Float32)
+        solver, halpha = two_block_solver(T; erank = 9, erank_tol = 5.0)
+        @test solver.kit == 1
+        # The ranks go up and down so that all the buffers are resized.
+        for (spectra, ranks) in (
+            (([1, 2, 3, 100, 400], [1, 2, 100]), [2, 1]),
+            (([1, 2, 3, 4, 400], [1, 2, 100]), [1, 1]),
+            (([1, 2, 3, 4, 5], [1, 2, 3]), [0, 0]),
+            (([1, 100, 100, 100, 100], [1, 2, 3]), [4, 0]),
+        )
+            set_scaling!(solver, spectra)
+            check_block_ranks(solver, halpha, ranks)
+        end
+    end
+    solver, halpha = two_block_solver(Float64; erank = [1, 0], erank_tol = 5.0)
+    set_scaling!(solver, ([1, 2, 3, 100, 400], [1, 2, 100]))
+    check_block_ranks(solver, halpha, [1, 0])
+    @test Loraine.Solvers.numerical_rank([-1e-20, 1.0, 1.0], 100.0, 3) == 2
+end
+
+@testset "Solve with one rank per matrix" begin
+    for options in (
+            ["erank" => [1, 0]],
+            ["erank" => [0, 1]],
+            ["erank" => 3, "erank_tol" => 100.0],
+        ),
+        preconditioner in (1, 2, 4)
+
+        model = JuMP.Model(Loraine.Optimizer)
+        JuMP.set_silent(model)
+        JuMP.set_attribute(model, "kit", 1)
+        JuMP.set_attribute(model, "preconditioner", preconditioner)
+        for (name, value) in options
+            JuMP.set_attribute(model, name, value)
+        end
+        JuMP.@variable(model, y[1:3])
+        JuMP.@variable(model, z[1:4])
+        JuMP.@constraint(
+            model,
+            [y[1] -1 -1; -1 y[2] -1; -1 -1 y[3]] in JuMP.PSDCone()
+        )
+        JuMP.@constraint(
+            model,
+            [z[1] 1 1 1; 1 z[2] 1 1; 1 1 z[3] 1; 1 1 1 z[4]] in JuMP.PSDCone()
+        )
+        JuMP.@objective(model, Min, sum(y) + sum(z))
+        JuMP.optimize!(model)
+        @test JuMP.termination_status(model) == JuMP.MOI.OPTIMAL
+        # The optimal value is 6 for the first matrix and 4 for the second.
+        @test JuMP.objective_value(model) ≈ 10 atol = 1e-4
+    end
+end
+
 end
