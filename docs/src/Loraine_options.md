@@ -43,7 +43,7 @@ matrix are chosen with the `"dense_condition"` option of
     - for problems with several matrices of different ranks, such as moment relaxations with localizing matrices, `erank` can be a vector with one rank per matrix, in the order of the matrix sizes printed by Loraine, e.g. `[1, 0, 3]`. A rank of 0 leaves a matrix out of the low-rank part of the preconditioner
 
 - `erank_tol` (only used when `kit = 1` and `preconditioner` is 1, or 4 after its switch to 1)
-    - if positive, the rank used for each matrix is, at each iteration, the number of eigenvalues of its scaling matrix larger than `erank_tol` times the smallest one, but at most `erank`; `100` is a reasonable value
+    - if positive, the rank used for each matrix is, at each iteration, the number of eigenvalues of its scaling matrix larger than `erank_tol` times the smallest one, but at most `erank`; `10` is a reasonable value
     - the preconditioner factorizes a matrix of order `sum(n_i * rank_i)`, where `n_i` are the matrix sizes; if this exceeds the number of variables, the direct solver is cheaper, so do not set `erank` too large
 
 - `timing` is not used when Loraine is called from JuMP
