@@ -10,9 +10,17 @@ function set_identity_chol!(solver::MySolver)
     return
 end
 
+# The CG residual becomes primal infeasibility, but `tol_cg` is relative to
+# `norm(h)`, which grows as the iterates approach the boundary of the cone.
+function cg_tolerance(solver::MySolver{T}, h) where {T}
+    b = LRO.cons_constant(solver.model)
+    target = solver.eDIMACS * (1 + norm(b)) / 10
+    return min(solver.tol_cg, max(target / norm(h), 4 * eps(T)))
+end
+
 function solve_cg(solver, A, h, M)
     # ConjugateGradients requires these keyword types on both architectures.
-    tol = Float64(solver.tol_cg)
+    tol = Float64(cg_tolerance(solver, h))
     max_iter = Int64(10000)
     direction = solver.dely
     fill!(direction, 0)

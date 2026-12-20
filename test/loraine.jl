@@ -453,6 +453,32 @@ end
     )
 end
 
+@testset "CG tolerance accounts for the size of the right-hand side" begin
+    LS = Loraine.Solvers
+    solver, _ = singular_schur_solver()
+    solver.tol_cg = 1e-3
+    solver.eDIMACS = 1e-6
+    target = 1e-7 * (1 + norm(Loraine.LRO.cons_constant(solver.model)))
+    @test (@inferred LS.cg_tolerance(solver, zeros(2))) == solver.tol_cg
+    @test LS.cg_tolerance(solver, [1e-6, 0.0]) == solver.tol_cg
+    @test LS.cg_tolerance(solver, [1e6, 0.0]) ≈ target / 1e6
+    @test LS.cg_tolerance(solver, [1e30, 0.0]) == 4 * eps()
+
+    # Enough distinct eigenvalues that CG needs many iterations.
+    n = 50
+    solver.dely = zeros(n)
+    solver.cg_data = LS.CGData(n, Float64)
+    A = Diagonal(collect(range(1.0, 100.0, n)))
+    h = fill(1e5, n)
+    direction, _, _ = LS.solve_cg(
+        solver,
+        (out, x) -> mul!(out, A, x),
+        h,
+        LS.MyM_no(solver.to),
+    )
+    @test norm(A * direction - h) <= 2 * target
+end
+
 @testset "Scaling uses only right singular vectors" begin
     LS = Loraine.Solvers
     for n in (1, 3, 7)

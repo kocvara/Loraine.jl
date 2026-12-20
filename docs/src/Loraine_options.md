@@ -27,6 +27,7 @@ matrix are chosen with the `"dense_condition"` option of
     - for the direct solver (`kit = 0`), value about `1e-7` should give a similar precision as default MOSEK
     - for the iterative solver (`kit = 1`), `eDIMACS` may need to be increased to `1e-6` or even `1e-5` to guarantee convergence of Loraine.
     - for the iterative solver (`kit = 1`), `tol_cg_min` should always be smaller than or equal to `eDIMACS`
+    - for the iterative solver (`kit = 1`), CG may use a smaller tolerance than `tol_cg_min`, so that its residual does not keep the primal infeasibility above `eDIMACS`
 
 - `preconditioner`
     - **per CG iteration**, 0 is faster (lower complexity) than 2 which is faster than 1
