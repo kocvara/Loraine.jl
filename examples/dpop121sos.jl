@@ -5,37 +5,39 @@ using Loraine
 using SumOfSquares
 using MultiFloats
 using Printf
+using Brisk
 
-loraine = Loraine.Optimizer{Float64x6}
-import Dualization
-dual_loraine = Dualization.dual_optimizer(loraine)
-solver = optimizer_with_attributes(dual_loraine, MOI.Silent() => false)
+# loraine = Loraine.Optimizer{Float64x4}
+# import Dualization
+# dual_loraine = Dualization.dual_optimizer(loraine)
+# solver = optimizer_with_attributes(dual_loraine, MOI.Silent() => false)
 
-# solver = optimizer_with_attributes(Brisk.Optimizer, MOI.Silent() => false)
+solver = optimizer_with_attributes(Brisk.Optimizer, MOI.Silent() => false)
 
 model = SOSModel(solver)
-set_attribute(model, "initpoint", 1)
-set_attribute(model, "eDIMACS", 1e-20)
-set_attribute(model, "maxit", 300)
+# set_attribute(model, "initpoint", 1)
+# set_attribute(model, "eDIMACS", 1e-20)
+# set_attribute(model, "maxit", 300)
 
 # # set_attribute(model, "mfipm", 1)
-# set_attribute(model, "prec", 256)
+set_attribute(model, "prec", "qd")
+
 # set_attribute(model, "nopolishr", 0)
 
 @polyvar x y
 
-k = 1
+k = 10
 epsi = 1/(2^(k - 1))
 # epsi = 0
 
-g1 = -x^3 - y - epsi^3
+g1 = -x^3 - y - 3 * epsi^2 * x
 g2 = 1 - x^2 - y^2
 g3 = y
 # g4 = 1 - y
 # p = x^2 + y^2 + 3 * x * y + epsi * (x + 2 * y)
 p = -x
 S = @set g1 >= 0 && g2 >= 0 && g3 >= 0 #&& g4 >= 0
-d = 1
+d = 18
 
 @variable(model, α)
 @objective(model, Max, α)
@@ -45,7 +47,7 @@ optimize!(model)
 # objective in full Float64x6 precision (Dualization passes Loraine's
 # high-precision dual objective through; JuMP's objective_value can't convert it)
 obj_hp = MOI.get(backend(model), MOI.ObjectiveValue())
-println("objective - epsi = ", obj_hp - Float64x6(epsi))
+# println("objective - epsi = ", obj_hp - Float64x4(epsi))
 
 solution_summary(model)
 

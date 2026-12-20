@@ -1,13 +1,14 @@
 
 # y2(1 − x2)2 + x2(1 − y2)2 + x2y2(x2 + y2 − 2)2 
 
-using LinearAlgebra, DynamicPolynomials
+using LinearAlgebra, DynamicPolynomials, Printf
 using JuMP
 using CSDP
 using Loraine
 using SumOfSquares
 using MultiFloats
 using Brisk
+using Printf
 
 # loraine = Loraine.Optimizer{Float64x4}
 # import Dualization
@@ -33,7 +34,7 @@ ye = y / epsi
 Reps =  xe^6 + ye^6 + 1 - (xe^4 * ye^2 + xe^4 + xe^2 * ye^4 + ye^4 + xe^2 + ye^2) + 3 * xe^2 * ye^2 
 p = Reps
 S = @set 1 - x^2 - y^2 >= 0
-d = 35
+d = 3
 
 @variable(model, α)
 @objective(model, Max, α)
