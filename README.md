@@ -90,6 +90,7 @@ preconditioner  # 0...no; 1...H_alpha; 2...H_beta; 4...hybrid [1]
 erank           # estimated rank, or a vector with one rank per matrix [1]
 erank_tol       # if positive, choose the rank of each matrix, with erank as maximum [0.0]
 aamat           # 0..A^TA; 1..diag(A^TA); 2..identity [2]
+scaling         # 1..scale the matrices to coefficients of similar size; 0..no scaling [0]
 verb            # 2..full output; 1..short output; 0..no output [1]
 initpoint       # 0..Loraine heuristics, 1..SDPT3-like heuristics [0]
 timing          # 1..yes, 0..no
