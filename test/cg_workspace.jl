@@ -315,12 +315,7 @@ end
                     i in eachindex(dims)
                 ]...,
             )
-            factor = if scalars == :general && rank == 1
-                Diagonal(diag(halpha.AAAATtau))
-            else
-                halpha.AAAATtau_fact
-            end
-            expected = I + V' * (factor \ V)
+            expected = I + V' * (halpha.AAAATtau_fact \ V)
             @test solver.y_buffer == rhs
             if T == Float64 && rank == 1
                 if scalars == :general
@@ -486,6 +481,270 @@ end
         @test halpha.cg_preconditioner === application
         @test halpha.cholS === factor
         @test all(isfinite, solver.err)
+    end
+end
+
+function two_block_solver(
+    T;
+    scalars = (Int64[1, 3], Int64[1, 2], T[1, 2]),
+    kws...,
+)
+    rng = MersenneTwister(31)
+    dims, nvar = [5, 3], 4
+    A = [
+        SparseMatrixCSC{T,Int64}(sparse(Symmetric(randn(rng, T, d, d)))) for
+        d in dims, _ in 1:nvar
+    ]
+    model = LRO.DualModel(
+        [SparseMatrixCSC{T,Int64}(spdiagm(ones(T, d))) for d in dims],
+        A,
+        ones(T, nvar),
+        SparseVector{T,Int64}(sparsevec(ones(T, 2))),
+        sparse(scalars..., nvar, 2),
+        Int64.(dims),
+    )
+    state = Loraine.Solvers.Solver{T}(
+        model;
+        kit = 1,
+        verb = 0,
+        initpoint = 1,
+        kws...,
+    )
+    solver, halpha = state.solver, state.halpha
+    solver.to = Loraine.Solvers.TimerOutput()
+    Loraine.Solvers.setup_solver(solver, halpha)
+    Loraine.Solvers.initial_point(solver)
+    return solver, halpha
+end
+
+# Scaling matrices whose eigenvalues are the square roots of `spectra`.
+function set_scaling!(solver, spectra)
+    for (idx, spectrum) in zip(LRO.matrix_indices(solver.model), spectra)
+        solver.X[idx] .= Diagonal(spectrum)
+        solver.S[idx] .= Matrix(I, length(spectrum), length(spectrum))
+    end
+    return Loraine.Solvers.prepare_W(solver)
+end
+
+function check_block_ranks(solver, halpha, ranks)
+    LS = Loraine.Solvers
+    LS.Prec_for_CG_tilS_prep(solver, halpha)
+    @test size.(halpha.Umat, 2) == ranks
+    P = Matrix(halpha.AAAATtau_fact)
+    for i in eachindex(ranks)
+        V =
+            Matrix(solver.workspace.coefficient_buffer[i])' *
+            kron(halpha.Umat[i], halpha.Z[i])
+        P += V * V'
+    end
+    op = LS.make_preconditioner(halpha, solver.workspace)
+    @test op === halpha.cg_preconditioner
+    check_application(op, P, eltype(P)[1, -2, 3, 1])
+    return
+end
+
+@testset "Preconditioner with one rank per matrix" begin
+    spectra = ([1, 2, 3, 100, 400], [1, 2, 100])
+    for T in (Float64, Float32),
+        (erank, ranks) in (
+            (2, [2, 2]),
+            (3, [3, 3]),
+            ([1, 1], [1, 1]),
+            ([2, 0], [2, 0]),
+            ([0, 1], [0, 1]),
+            ([0, 0], [0, 0]),
+            ([1, 9], [1, 3]),
+        )
+
+        @testset "$T erank=$erank" begin
+            solver, halpha = two_block_solver(T; erank)
+            @test solver.kit == 1
+            set_scaling!(solver, spectra)
+            check_block_ranks(solver, halpha, ranks)
+        end
+    end
+    @test_throws DimensionMismatch two_block_solver(Float64; erank = [1, 2, 3])
+    @test two_block_solver(Float64; erank = [4, 2])[1].kit == 0
+    @test two_block_solver(Float64; erank = [4, 1])[1].kit == 1
+end
+
+@testset "Rank chosen from the scaling matrices" begin
+    for T in (Float64, Float32)
+        solver, halpha = two_block_solver(T; erank = 9, erank_tol = 5.0)
+        @test solver.kit == 1
+        # The ranks go up and down so that all the buffers are resized.
+        for (spectra, ranks) in (
+            (([1, 2, 3, 100, 400], [1, 2, 100]), [2, 1]),
+            (([1, 2, 3, 4, 400], [1, 2, 100]), [1, 1]),
+            (([1, 2, 3, 4, 5], [1, 2, 3]), [0, 0]),
+            (([1, 100, 100, 100, 100], [1, 2, 3]), [4, 0]),
+        )
+            set_scaling!(solver, spectra)
+            check_block_ranks(solver, halpha, ranks)
+        end
+    end
+    solver, halpha = two_block_solver(Float64; erank = [1, 0], erank_tol = 5.0)
+    set_scaling!(solver, ([1, 2, 3, 100, 400], [1, 2, 100]))
+    check_block_ranks(solver, halpha, [1, 0])
+    @test Loraine.Solvers.numerical_rank([-1e-20, 1.0, 1.0], 100.0, 3) == 2
+end
+
+@testset "Diagonal that replaces the small eigenvalues" begin
+    for T in (Float64, Float32)
+        solver, halpha = two_block_solver(T; erank = [0, 0])
+        @test solver.aamat == 2
+        # The scaling matrices are 2I and 3I.
+        set_scaling!(solver, (fill(4, 5), fill(9, 3)))
+        Loraine.Solvers.Prec_for_CG_tilS_prep(solver, halpha)
+        @test halpha.baseline ≈ fill(T(13), 4)
+        # It is exact if the columns of the Jacobian are orthogonal.
+        solver.aamat = 1
+        Loraine.Solvers.Prec_for_CG_tilS_prep(solver, halpha)
+        J1, J2 = solver.workspace.coefficient_buffer
+        AtA(J) = diag(Matrix(J)' * Matrix(J))
+        @test halpha.baseline ≈ 4 * AtA(J1) + 9 * AtA(J2)
+    end
+end
+
+@testset "Regularized Cholesky of the sparse part" begin
+    LS = Loraine.Solvers
+    # Numerically singular, with a diagonal of very different magnitudes.
+    H = [1e-10 0 0; 0 1e10 1e10; 0 1e10 1e10*(1-1e-15)]
+    for storage in (Matrix, sparse)
+        @test !issuccess(LS._cholesky!(nothing, storage(H)))
+        F = LS._regularized_cholesky!(nothing, storage(H))
+        @test issuccess(F)
+        # The small entry is kept.
+        @test (F\[1.0, 0, 0])[1] ≈ 1e10 rtol = 1e-6
+        # The factor can be reused for a matrix with the same pattern.
+        G = [1.0 0 0; 0 2 1; 0 1 2]
+        @test LS._regularized_cholesky!(F, storage(G)) \ ones(3) ≈ G \ ones(3)
+        @test_throws PosDefException LS._regularized_cholesky!(
+            nothing,
+            storage(-G),
+        )
+    end
+end
+
+@testset "Preconditioner with coupled scalar constraints" begin
+    LS = Loraine.Solvers
+    for T in (Float64, Float32), erank in (1, 2, [2, 0])
+        # The first scalar constraint involves two variables.
+        scalars = (Int64[1, 2, 3], Int64[1, 1, 2], T[10, -10, 2])
+        solver, halpha = two_block_solver(T; scalars, erank)
+        set_scaling!(solver, ([1, 2, 3, 100, 400], [1, 2, 100]))
+        LS.Prec_for_CG_tilS_prep(solver, halpha)
+        @test !LS.has_rank_one_formula(halpha)
+        P = Matrix(halpha.AAAATtau)
+        @test !isdiag(P)
+        for i in 1:2
+            V =
+                Matrix(solver.workspace.coefficient_buffer[i])' *
+                kron(halpha.Umat[i], halpha.Z[i])
+            P += V * V'
+        end
+        op = LS.make_preconditioner(halpha, solver.workspace)
+        for x in eachcol(Matrix{T}(I, 4, 4))
+            @test op(zeros(T, 4), Vector(x)) ≈ P \ x
+        end
+    end
+end
+
+@testset "Sparse solve and product for the preconditioner" begin
+    LS = Loraine.Solvers
+    rng = MersenneTwister(5)
+    for n in (1, 10, 60), density in (0.02, 0.3), k in (0, 1, 25)
+        C = sprandn(rng, n, n, density)
+        H = C * C' + I
+        # Rows that are empty, sparse and dense
+        B = sprandn(rng, n, k, 0.05)
+        n > 1 && k > 0 && (B[2, :] .= 1)
+        expected = Matrix(B)' * (Matrix(H) \ Matrix(B))
+        S = fill(NaN, k, k)
+        for F in (cholesky(Hermitian(H)), cholesky(Hermitian(Matrix(H))))
+            @test LS.gram_solve!(S, F, B) ≈ expected
+        end
+        D = Diagonal(rand(rng, n) .+ 1)
+        @test LS.gram_solve!(S, D, B) ≈ Matrix(B)' * (D \ Matrix(B))
+        @test issymmetric(S)
+    end
+end
+
+@testset "Corrections of an ill-conditioned preconditioner" begin
+    LS = Loraine.Solvers
+    n = 6
+    entries = [(i, j) for j in 1:3 for i in 1:j]
+    A = [
+        sparse(unique([i, j]), unique([j, i]), ones(i == j ? 1 : 2), 3, 3)
+        for _ in 1:1, (i, j) in entries
+    ]
+    model = LRO.ModelWorkspace(
+        LRO.primal_model(
+            LRO.DualModel(
+                [spzeros(3, 3)],
+                A,
+                zeros(n),
+                SparseVector{Float64,Int64}(spzeros(0)),
+                SparseMatrixCSC{Float64,Int64}(spzeros(n, 0)),
+                Int64[3],
+            ),
+        ),
+    )
+    U, Z = [reshape([1.0, 2.0, 3.0], 3, 1)], [[1.0 0 0; 2 1 0; 1 3 2]]
+    V = Matrix(model.coefficient_buffer[1])' * kron(U[1], Z[1])
+    function relative_error(d, corrections)
+        D = Diagonal(d)
+        S = cholesky(Symmetric(I + V' * (D \ V)))
+        op = LS.MyM(model, D, U, Z, S)
+        x = V * (V' * ones(n))
+        LS.set_corrections!(op, ones(n), zeros(n))
+        chosen = op.corrections
+        corrections || (op.corrections = 0)
+        exact = Float64.((big.(Matrix(D)) + big.(V) * big.(V)') \ big.(x))
+        return norm(op(zeros(n), x) - exact) / norm(exact), chosen
+    end
+    # Nothing to correct
+    error, chosen = relative_error(ones(n), true)
+    @test chosen == 0
+    @test error < 1e-10
+    # The entries of `D` have very different magnitudes.
+    d = [1e-11, 1e-3, 1e-9, 1e-5, 1e-10, 1e-7]
+    error, chosen = relative_error(d, true)
+    @test 1 <= chosen <= LS.MAX_CORRECTIONS
+    @test error < 1e-6
+    @test relative_error(d, false)[1] > 100 * error
+end
+
+@testset "Solve with one rank per matrix" begin
+    for options in (
+            ["erank" => [1, 0]],
+            ["erank" => [0, 1]],
+            ["erank" => 3, "erank_tol" => 100.0],
+        ),
+        preconditioner in (1, 2, 4)
+
+        model = JuMP.Model(Loraine.Optimizer)
+        JuMP.set_silent(model)
+        JuMP.set_attribute(model, "kit", 1)
+        JuMP.set_attribute(model, "preconditioner", preconditioner)
+        for (name, value) in options
+            JuMP.set_attribute(model, name, value)
+        end
+        JuMP.@variable(model, y[1:3])
+        JuMP.@variable(model, z[1:4])
+        JuMP.@constraint(
+            model,
+            [y[1] -1 -1; -1 y[2] -1; -1 -1 y[3]] in JuMP.PSDCone()
+        )
+        JuMP.@constraint(
+            model,
+            [z[1] 1 1 1; 1 z[2] 1 1; 1 1 z[3] 1; 1 1 1 z[4]] in JuMP.PSDCone()
+        )
+        JuMP.@objective(model, Min, sum(y) + sum(z))
+        JuMP.optimize!(model)
+        @test JuMP.termination_status(model) == JuMP.MOI.OPTIMAL
+        # The optimal value is 6 for the first matrix and 4 for the second.
+        @test JuMP.objective_value(model) ≈ 10 atol = 1e-4
     end
 end
 

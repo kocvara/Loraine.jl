@@ -74,7 +74,8 @@ mutable struct MySolver{T,M,W}
     tol_cg_min::T
     eDIMACS::T
     preconditioner::Int64
-    erank::Int64
+    erank::Union{Int64,Vector{Int64}} # one rank, or one per matrix
+    erank_tol::T
     aamat::Int64
     fig_ev::Int64
     verb::Int64
@@ -167,7 +168,8 @@ mutable struct MySolver{T,M,W}
         tol_cg_min::Float64,
         eDIMACS::Float64,
         preconditioner::Int64,
-        erank::Int64,
+        erank::Union{Int64,Vector{Int64}},
+        erank_tol::Float64,
         aamat::Int64,
         fig_ev::Int64,
         verb::Int64,
@@ -186,6 +188,7 @@ mutable struct MySolver{T,M,W}
         solver.eDIMACS = eDIMACS
         solver.preconditioner = preconditioner
         solver.erank = erank
+        solver.erank_tol = erank_tol
         solver.aamat = aamat
         solver.fig_ev = fig_ev
         solver.verb = verb
@@ -203,6 +206,9 @@ struct RankOneBlock{T}
     contraction::SparseMatrixCSC{T,Int}
 end
 
+# See `set_corrections!`
+const MAX_CORRECTIONS = 10
+
 mutable struct MyM{T,M,F,C}
     const model::M # `LRO.ModelWorkspace`
     AAAATtau_fact::F
@@ -217,6 +223,9 @@ mutable struct MyM{T,M,F,C}
     const chunk::Vector{Matrix{T}}
     const xx::Vector{Vector{T}}
     const yy::Vector{Matrix{T}}
+    const y::Vector{T}
+    # Number of corrections of the SMW formula, see `set_corrections!`
+    corrections::Int
 end
 
 mutable struct Halpha{T,M,F}
@@ -228,8 +237,12 @@ mutable struct Halpha{T,M,F}
     AAAATtau_diag::Vector{T}
     AAAATtau_fact::F
     cg_preconditioner::Union{Nothing,MyM{T,M,F,Cholesky{T,Matrix{T}}}}
-    cg_assembly::Union{Nothing,NTuple{3,Matrix{T}}}
+    cg_assembly::Union{Nothing,NTuple{2,Matrix{T}}}
     cg_rank_one::Union{Nothing,Vector{RankOneBlock{T}}}
+    # `diag(A_i' * A_i)` of each matrix block, for `aamat = 1`
+    AtA_diag::Vector{Vector{T}}
+    # Diagonal that replaces `sum_i A_i' * (W0_i ⊗ W0_i) * A_i`
+    baseline::Vector{T}
 
     function Halpha{T,M,F}(kit::Int64) where {T,M,F}
         return new{T,M,F}(
@@ -243,6 +256,8 @@ mutable struct Halpha{T,M,F}
             nothing,
             nothing,
             nothing,
+            Vector{T}[],
+            T[],
         )
     end
 end
@@ -258,27 +273,88 @@ function Halpha(solver::MySolver{T,M,W}) where {T,M,W}
     return Halpha{T,W,F}(solver.kit)
 end
 
-struct Solver{T,S,H} <: SolverCore.AbstractOptimizationSolver
-    model::LRO.Model{T}
+include("scaling.jl")
+
+mutable struct Solver{T,S,H} <: SolverCore.AbstractOptimizationSolver
+    const model::LRO.Model{T}
+    # `solver` and `halpha` are those of the scaled model if there is a scaling
     solver::S
     halpha::H
-    stats::SolverCore.GenericExecutionStats{T,Vector{T},Vector{T},Any}
+    scaling::Union{Nothing,Scaling{T}}
+    const stats::SolverCore.GenericExecutionStats{T,Vector{T},Vector{T},Any}
+    const dense_condition::Any
 end
 
 function Solver{T}(src::Union{LRO.Model,LRO.DualModel}; kws...) where {T}
     model = LRO.primal_model(src)
-    dual = LRO.dual_model(model)
     options = Dict(string(kw[1]) => kw[2] for kw in kws)
     stats = SolverCore.GenericExecutionStats(model)
+    scaling = nothing
+    if _use_scaling(get(options, "scaling", 0))
+        scaling = Scaling(model)
+        solver, halpha = _load(scale(model, scaling), options)
+    else
+        solver, halpha = _load(model, options)
+    end
+    dense_condition =
+        get(options, "dense_condition", LRO.default_dense_condition())
+    return Solver(model, solver, halpha, scaling, stats, dense_condition)
+end
+
+function _load(model::LRO.Model{T}, options) where {T}
+    dual = LRO.dual_model(model)
     solver, halpha = load(dual, options; T)
     solver.X = LRO.VectorizedConeVector(zeros(T, dual.meta.nvar), dual.dim)
-    solver.y = stats.solution
-    return Solver(model, solver, halpha, stats)
+    solver.y = zeros(T, model.meta.nvar)
+    return solver, halpha
+end
+
+function _use_scaling(value)
+    if !(value in (0, 1))
+        throw(ArgumentError("`scaling` must be 0 or 1, got $value"))
+    end
+    return value == 1
+end
+
+# LowRankOpt only passes the options to `solve!`, after building the solver.
+function set_scaling!(solver::Solver, value)
+    use = _use_scaling(value)
+    if use == !isnothing(solver.scaling)
+        return
+    end
+    scaling = use ? Scaling(solver.model) : nothing
+    model = use ? scale(solver.model, scaling) : solver.model
+    old = solver.solver
+    options = Dict{String,Any}("dense_condition" => solver.dense_condition)
+    solver.solver, solver.halpha = _load(model, options)
+    for field in OPTION_FIELDS
+        setproperty!(solver.solver, field, getproperty(old, field))
+    end
+    solver.scaling = scaling
+    return
 end
 
 function LRO.MOI.get(solver::Solver, ::LRO.DualSolution)
     return LRO.VectorizedConeVector(-solver.stats.multipliers, solver.model.dim)
 end
+
+# Options stored in `MySolver`
+const OPTION_FIELDS = (
+    :kit,
+    :tol_cg,
+    :tol_cg_up,
+    :tol_cg_min,
+    :eDIMACS,
+    :preconditioner,
+    :erank,
+    :erank_tol,
+    :aamat,
+    :fig_ev,
+    :verb,
+    :initpoint,
+    :timing,
+    :maxit,
+)
 
 const STATUS_MAP = [
     :unknown,
@@ -294,28 +370,38 @@ function SolverCore.solve!(
     model::NLPModels.AbstractNLPModel; # Same as `solver.model`, we can ignore
     kws...,
 )
+    start = time()
+    for kw in kws
+        if Symbol(kw[1]) == :scaling
+            set_scaling!(solver, kw[2])
+        end
+    end
+    scaling_time = time() - start
     for kw in kws
         field = Symbol(kw[1])
-        if field == :verbose
+        if field == :scaling
+            continue
+        elseif field == :verbose
             field = :verb # TODO rename to :verbose to follow NLPModels convention
         end
-        setproperty!(solver.solver, field, kw[2])
+        value = field == :erank ? _erank(kw[2]) : kw[2]
+        setproperty!(solver.solver, field, value)
     end
     solver.solver.to = TimerOutput()
     solve(solver.solver, solver.halpha)
     solver.stats.status = STATUS_MAP[solver.solver.status+1]
-    SolverCore.set_objective!(
-        solver.stats,
-        NLPModels.obj(solver.model, solver.solver.y),
-    )
+    y = _unscaled_solution(solver.solver.y, solver.scaling)
+    X = _unscaled_multipliers(solver.solver.X, solver.scaling)
+    SolverCore.set_objective!(solver.stats, NLPModels.obj(solver.model, y))
+    # The scaling preserves the objective values.
     SolverCore.set_solver_specific!(
         solver.stats,
         :dual_objective,
         -NLPModels.obj(solver.solver.model, solver.solver.X),
     )
-    SolverCore.set_solution!(solver.stats, solver.solver.y)
-    SolverCore.set_constraint_multipliers!(solver.stats, -solver.solver.X.x)
-    solver.stats.elapsed_time = solver.solver.tottime
+    SolverCore.set_solution!(solver.stats, y)
+    SolverCore.set_constraint_multipliers!(solver.stats, -X.x)
+    solver.stats.elapsed_time = scaling_time + solver.solver.tottime
     solver.stats.iter = solver.solver.iter
     return
 end
@@ -332,7 +418,9 @@ const DEFAULT_OPTIONS = Dict{String,Any}(
     "eDIMACS" => 1.0e-7,
     "preconditioner" => 1,
     "erank" => 1,
-    "aamat" => 1,
+    "erank_tol" => 0.0,
+    "aamat" => 2,
+    "scaling" => 0,
     "fig_ev" => 0,
     "verb" => 1,
     "initpoint" => 0,
@@ -341,6 +429,13 @@ const DEFAULT_OPTIONS = Dict{String,Any}(
     "dense_condition" => LRO.default_dense_condition(),
 )
 
+_erank(erank::Real) = Int64(erank)
+_erank(erank::AbstractVector) = Vector{Int64}(erank)
+
+block_erank(solver, i::Integer) = _block_erank(solver.erank, i)
+_block_erank(erank::Int64, _) = erank
+_block_erank(erank::Vector{Int64}, i) = erank[i]
+
 function load(model, options::Dict; T = Float64)
     kit = Int64(get(options, "kit", 0))
     tol_cg = get(options, "tol_cg", 1.0e-2)
@@ -348,8 +443,9 @@ function load(model, options::Dict; T = Float64)
     tol_cg_min = get(options, "tol_cg_min", 1.0e-7)
     eDIMACS = get(options, "eDIMACS", 1.0e-7)
     preconditioner = Int64(get(options, "preconditioner", 1))
-    erank = Int64(get(options, "erank", 1))
-    aamat = Int64(get(options, "aamat", 1))
+    erank = _erank(get(options, "erank", 1))
+    erank_tol = Float64(get(options, "erank_tol", 0.0))
+    aamat = Int64(get(options, "aamat", 2))
     fig_ev = Int64(get(options, "fig_ev", 0))
     verb = Int64(get(options, "verb", 1))
     initpoint = Int64(get(options, "initpoint", 0))
@@ -366,6 +462,7 @@ function load(model, options::Dict; T = Float64)
         eDIMACS,
         preconditioner,
         erank,
+        erank_tol,
         aamat,
         fig_ev,
         verb,
@@ -408,7 +505,7 @@ function load(model, options::Dict; T = Float64)
             solver.preconditioner
         )
     end
-    if erank < 0
+    if any(<(0), erank)
         solver.erank = 1
         @printf(
             " ---Parameter erank negative, setting erank = %1d\n",
@@ -503,9 +600,11 @@ function solve(solver::MySolver, halpha::Halpha)
             #         if (cg_iter2>erank*nlmi*sqrt(n)/1 && iter>sqrt(n)/60)||cg_iter2>100 %for SNL problems
             if (
                 solver.cg_iter_cor / 2 >
-                solver.erank *
-                LRO.num_matrices(solver.model) *
-                sqrt(solver.model.meta.ncon)/20 &&
+                sum(
+                    i -> block_erank(solver, i.value),
+                    LRO.matrix_indices(solver.model);
+                    init = 0,
+                ) * sqrt(solver.model.meta.ncon)/20 &&
                 solver.iter > sqrt(solver.model.meta.ncon) / 60
             ) || solver.cg_iter_cor > 100
                 solver.preconditioner = 1
@@ -595,6 +694,15 @@ function setup_solver(solver::MySolver{T}, halpha::Halpha) where {T}
         push!(solver.eigen_workspaces, LRO.EigenWorkspace(solver.kron_tmp[end]))
     end
 
+    if solver.erank isa Vector{Int64} &&
+       length(solver.erank) != LRO.num_matrices(solver.model)
+        throw(
+            DimensionMismatch(
+                "`erank` has $(length(solver.erank)) entries but the problem has $(LRO.num_matrices(solver.model)) matrices",
+            ),
+        )
+    end
+
     halpha.Umat = Matrix{T}[]
     halpha.cg_preconditioner = nothing
     halpha.cg_assembly = nothing
@@ -604,10 +712,16 @@ function setup_solver(solver::MySolver{T}, halpha::Halpha) where {T}
     halpha.AAAATtau = nothing
     halpha.AAAATtau_diag = zeros(T, ncon)
     halpha.AAAATtau_fact = nothing
+    empty!(halpha.AtA_diag)
+    empty!(halpha.baseline)
 
     for mat_idx in LRO.matrix_indices(solver.model)
         dim = LRO.side_dimension(solver.model, mat_idx)
-        push!(halpha.Umat, zeros(T, dim, solver.erank))
+        # With `erank_tol`, the rank is only known once `W` is available.
+        rank =
+            solver.erank_tol > 0 ? 0 :
+            min(dim, block_erank(solver, mat_idx.value))
+        push!(halpha.Umat, zeros(T, dim, rank))
         push!(halpha.Z, zeros(T, dim, dim))
         # tmp = Matrix(I(dim))
         # push!(halpha.cholS,cholesky(tmp))
@@ -620,11 +734,11 @@ function setup_solver(solver::MySolver{T}, halpha::Halpha) where {T}
             end
             solver.kit = 0
         elseif LRO.num_matrices(solver.model) > 0 &&
-               solver.erank >=
-               maximum(
-            Base.Fix1(LRO.side_dimension, solver.model),
-            LRO.matrix_indices(solver.model),
-        ) - 1
+               solver.erank_tol <= 0 &&
+               all(LRO.matrix_indices(solver.model)) do i
+                   return block_erank(solver, i.value) >=
+                          LRO.side_dimension(solver.model, i) - 1
+               end
             if solver.verb > 0
                 @warn(
                     "Switching to a direct solver, erank bigger than matrix size"
@@ -639,12 +753,12 @@ function setup_solver(solver::MySolver{T}, halpha::Halpha) where {T}
         solver.chol_work = zeros(T, ncon, ncon)
     end
     if solver.kit == 1 && solver.preconditioner in (1, 4)
-        buffers = cg_assembly!(halpha, T, ncon, sum(length, halpha.Umat))
         init_AAAATtau!(halpha, solver.workspace, T)
+        buffers = cg_assembly!(halpha, T, ncon, sum(length, halpha.Umat))
         # Placeholder factors are replaced before the first CG application.
         halpha.cholS = Cholesky(buffers[2], 'U', 0)
         halpha.cg_preconditioner = make_preconditioner(halpha, solver.workspace)
-        if solver.erank == 1 && solver.preconditioner == 1
+        if solver.preconditioner == 1 && has_rank_one_formula(halpha)
             cg_rank_one!(halpha, solver.workspace)
         end
     end
@@ -671,6 +785,8 @@ function myIPstep(solver::MySolver{T}, halpha::Halpha) where {T}
     @timeit solver.to "predictor" begin
         predictor(solver, halpha::Halpha)
     end
+    # The linear solver failed, there is no direction for the corrector.
+    solver.status in (3, 5) && return
 
     sigma_update(solver)
 
@@ -818,7 +934,6 @@ end
 
 function Prec_for_CG_beta(solver::MySolver{T}, halpha) where {T}
     nlmi = LRO.num_matrices(solver.model)
-    kk = solver.erank .* ones(Int64, nlmi, 1)
     nvar = solver.model.meta.ncon
 
     ntot=0
@@ -833,7 +948,7 @@ function Prec_for_CG_beta(solver::MySolver{T}, halpha) where {T}
         for i in LRO.matrix_indices(solver.model)
             ilmi = i.value
             n = size(solver.W[i], 1)
-            k = kk[ilmi]
+            k = min(n, block_erank(solver, ilmi))
             F = eigen(solver.W[i])
             lambdaf = F.values
             lambda_s = lambdaf[1:(n-k)]
@@ -873,14 +988,16 @@ function (t::MyM_beta)(Mx::Vector{T}, x::Vector{T}) where {T}
     @. Mx = x / t.AAAATtau
 end
 
+# The first buffer is only used by the rank-one formula
 function cg_assembly!(halpha, ::Type{T}, nvar, sizeS) where {T}
     buffers = halpha.cg_assembly
-    if isnothing(buffers) || size(buffers[1]) != (nvar, sizeS)
-        buffers = (
-            zeros(T, nvar, sizeS),
-            zeros(T, sizeS, sizeS),
-            zeros(T, nvar, sizeS),
-        )
+    size_t = has_rank_one_formula(halpha) ? (nvar, sizeS) : (0, 0)
+    if isnothing(buffers) ||
+       size(buffers[1]) != size_t ||
+       size(buffers[2], 1) != sizeS
+        # Let the previous buffers be freed before allocating the new ones.
+        halpha.cg_assembly = nothing
+        buffers = (zeros(T, size_t), zeros(T, sizeS, sizeS))
         halpha.cg_assembly = buffers
     end
     return buffers
@@ -930,11 +1047,52 @@ function rank_one_product!(t, block::RankOneBlock, U, Z, weights)
     return t
 end
 
+all_rank_one(halpha) = all(U -> size(U, 2) == 1, halpha.Umat)
+
+# `prec_alpha_S!` needs a diagonal `AAAATtau`
+function has_rank_one_formula(halpha)
+    return isnothing(halpha.AAAATtau) && all_rank_one(halpha)
+end
+
+# Number of eigenvalues (in increasing order) above `tol` times the smallest
+# one, at most `max_rank`. Round-off can make the smallest one nonpositive.
+function numerical_rank(values, tol, max_rank)
+    floor = max(first(values), eps(eltype(values)) * last(values))
+    return min(max_rank, count(>(tol * floor), values))
+end
+
+# The rank may differ between iterations, unlike the rank set by `erank` only.
+function adaptive_cg_scaling!(solver::MySolver{T}, halpha, i) where {T}
+    workspace, W = solver.eigen_workspaces[i.value], solver.W[i].matrix
+    values, vectors =
+        LRO.eigen!(workspace, copyto!(workspace.scratch, W); vectors = true)
+    n = size(W, 1)
+    max_rank = min(n, block_erank(solver, i.value))
+    k = numerical_rank(values, solver.erank_tol, max_rank)
+    if size(halpha.Umat[i.value], 2) != k
+        halpha.Umat[i.value] = zeros(T, n, k)
+        # Its buffers have the size of the previous `Umat`.
+        halpha.cg_preconditioner = nothing
+    end
+    return cg_scaling!(
+        halpha.Umat[i.value],
+        halpha.Z[i.value],
+        values,
+        vectors,
+        W,
+        solver.aamat,
+    )
+end
+
 # W = W0 + U*U', so the Cholesky factor for the preconditioner is
 # chol(2W0 + U*U') = chol(2W - U*U'). Reuse the spectral and factor buffers.
 function cg_scaling!(U, Z, workspace, W, aamat)
     values, vectors =
         LRO.eigen!(workspace, copyto!(workspace.scratch, W); vectors = true)
+    return cg_scaling!(U, Z, values, vectors, W, aamat)
+end
+
+function cg_scaling!(U, Z, values, vectors, W, aamat)
     n, k = size(U)
     small = view(values, 1:(n-k))
     tau = if isempty(small)
@@ -988,11 +1146,32 @@ end
 _zero_entries!(H::SparseMatrixCSC) = fill!(nonzeros(H), zero(eltype(H)))
 _zero_entries!(H::Matrix) = fill!(H, zero(eltype(H)))
 
-_cholesky!(::Nothing, H) = cholesky(Hermitian(H))
-_cholesky!(F::SparseArrays.CHOLMOD.Factor, H) = cholesky!(F, Hermitian(H))
+# The factorization may have failed; check it with `issuccess`.
+_cholesky!(::Nothing, H) = cholesky(Hermitian(H); check = false)
+function _cholesky!(F::SparseArrays.CHOLMOD.Factor, H)
+    return cholesky!(F, Hermitian(H); check = false)
+end
 function _cholesky!(F::Cholesky, H::Matrix)
     copyto!(F.factors, H)
-    cholesky!(Hermitian(F.factors))
+    return cholesky!(Hermitian(F.factors); check = false)
+end
+
+# Near the solution, the diagonal of `H` spreads over more orders of magnitude
+# than the precision of `T`, so `H` can be numerically singular. It is only used
+# in the preconditioner, so we may increase its diagonal. The increase is
+# relative to each entry, as a multiple of `I` would swamp the small ones.
+function _regularized_cholesky!(F, H)
+    T = eltype(H)
+    F = _cholesky!(F, H)
+    increase = 100 * eps(T)
+    while !issuccess(F)
+        increase > 1 && throw(PosDefException(1))
+        for i in axes(H, 1)
+            H[i, i] *= 1 + increase
+        end
+        F = _cholesky!(F, H)
+        increase *= 100
+    end
     return F
 end
 
@@ -1003,7 +1182,7 @@ function fill_AAAATtau!(halpha, solver, baseline)
     H = halpha.AAAATtau
     if isnothing(H)
         d = halpha.AAAATtau_fact.diag
-        fill!(d, baseline)
+        copyto!(d, baseline)
         for k in axes(C, 2)
             w = X[k] * solver.S_lin_inv[k]
             for p in nzrange(C, k)
@@ -1014,7 +1193,7 @@ function fill_AAAATtau!(halpha, solver, baseline)
     end
     _zero_entries!(H)
     for i in axes(H, 1)
-        H[i, i] = baseline
+        H[i, i] = baseline[i]
     end
     for k in axes(C, 2)
         w = X[k] * solver.S_lin_inv[k]
@@ -1022,18 +1201,7 @@ function fill_AAAATtau!(halpha, solver, baseline)
             H[rows[q], rows[p]] += w * values[q] * conj(values[p])
         end
     end
-    halpha.AAAATtau_fact = _cholesky!(halpha.AAAATtau_fact, H)
-    return
-end
-
-function preconditioner_weights!(weights, base::AbstractVector)
-    weights .= sqrt.(1 ./ base)
-    return
-end
-
-function preconditioner_weights!(weights, base)
-    indices = view(CartesianIndices(base), diagind(base))
-    weights .= sqrt.(1 ./ view(base, indices))
+    halpha.AAAATtau_fact = _regularized_cholesky!(halpha.AAAATtau_fact, H)
     return
 end
 
@@ -1048,71 +1216,123 @@ function factor_preconditioner!(halpha, S)
     return
 end
 
+# `diag(A_i' * A_i)`, i.e., the squared norms of the coefficient matrices of
+# each variable in matrix `i`. The coefficients do not change, so this is
+# computed once.
+function init_AtA_diag!(halpha::Halpha{T}, solver) where {T}
+    nvar = solver.model.meta.ncon
+    length(halpha.baseline) == nvar && return
+    resize!(halpha.baseline, nvar)
+    empty!(halpha.AtA_diag)
+    buffer = solver.workspace.coefficient_buffer
+    for i in LRO.matrix_indices(solver.model)
+        if isnothing(buffer)
+            push!(halpha.AtA_diag, ones(T, nvar))
+            continue
+        end
+        J = buffer[i.value]
+        @assert size(J, 2) == nvar
+        push!(halpha.AtA_diag, T.(vec(sum(abs2, J; dims = 1))))
+    end
+    return
+end
+
+# The cancellation in the SMW formula for `D + V * V'` grows with the ratio of
+# `V * V'` and `D`. Near the solution, no correction can recover the lost digits
+# and the preconditioner may become indefinite. So add a tiny multiple of the
+# diagonal of `V * V' = A' * (U * U' ⊗ Z * Z') * A`, where `Z * Z' = 2W - U * U'`,
+# to `D`. We ignore the products of different entries of a column of `A`, as only
+# the order of magnitude matters.
+function bound_cancellation!(d::Vector{T}, buffer, U, W, i) where {T}
+    (isnothing(buffer) || size(U, 2) == 0) && return
+    J = buffer[i]
+    n = size(U, 1)
+    factor = eps(T)^(3 // 4)
+    for v in axes(J, 2)
+        total = zero(T)
+        for l in nzrange(J, v)
+            b, a = divrem(Int(rowvals(J)[l]) - 1, n) .+ 1
+            Ua = Ub = zero(T)
+            for j in axes(U, 2)
+                Ua += abs2(U[a, j])
+                Ub += abs2(U[b, j])
+            end
+            total += abs2(nonzeros(J)[l]) * Ub * (2 * W[a, a] - Ua)
+        end
+        d[v] += factor * total
+    end
+    return
+end
+
 function Prec_for_CG_tilS_prep(solver::MySolver{T}, halpha) where {T}
     @timeit solver.to "prec" begin
         nvar = solver.model.meta.ncon
 
         init_AAAATtau!(halpha, solver.workspace, T)
-        baseline = zero(T)
-        sizeS = sum(length, halpha.Umat; init = 0)
+        init_AtA_diag!(halpha, solver)
+        baseline = halpha.baseline
+        fill!(baseline, zero(T))
+        total = zero(T)
 
-        lbt = 1
         if LRO.num_matrices(solver.model) > 0
             for i in LRO.matrix_indices(solver.model)
                 ilmi = i.value
-                ttau = cg_scaling!(
-                    halpha.Umat[ilmi],
-                    halpha.Z[ilmi],
-                    solver.eigen_workspaces[ilmi],
-                    solver.W[i].matrix,
-                    solver.aamat,
-                )
+                ttau = if solver.erank_tol > 0
+                    adaptive_cg_scaling!(solver, halpha, i)
+                else
+                    cg_scaling!(
+                        halpha.Umat[ilmi],
+                        halpha.Z[ilmi],
+                        solver.eigen_workspaces[ilmi],
+                        solver.W[i].matrix,
+                        solver.aamat,
+                    )
+                end
 
                 if solver.aamat < 3
-                    baseline += ttau^2
+                    total += ttau^2
+                    if solver.aamat == 1
+                        baseline .+= ttau^2 .* halpha.AtA_diag[ilmi]
+                    end
                 end
             end
+        end
+        if solver.aamat == 1
+            # Variables that appear in no matrix keep the identity baseline
+            for j in eachindex(baseline)
+                if iszero(baseline[j])
+                    baseline[j] = total
+                end
+            end
+        else
+            fill!(baseline, total)
+        end
+        for i in LRO.matrix_indices(solver.model)
+            bound_cancellation!(
+                baseline,
+                solver.workspace.coefficient_buffer,
+                halpha.Umat[i.value],
+                solver.W[i].matrix,
+                i.value,
+            )
         end
 
         # Factorize once here; `AAAATtau` is constant for the whole predictor/corrector
         # CG solve, so this avoids re-factorizing it on every single CG iteration.
         fill_AAAATtau!(halpha, solver, baseline)
 
-        if solver.erank > 1 #slow formula
-            # @timeit solver.to "prec3" begin
-            t, S, solved_t = cg_assembly!(halpha, T, nvar, sizeS)
-            if LRO.num_matrices(solver.model) > 0
-                for mat_idx in LRO.matrix_indices(solver.model)
-                    ilmi = mat_idx.value
-                    n = size(solver.W[mat_idx], 1)
-                    k = size(halpha.Umat[ilmi], 2)
-                    TT = kron(halpha.Umat[ilmi], halpha.Z[ilmi])
-                    mul!(
-                        view(t, :, Int(lbt):Int(lbt+k*n-1)),
-                        _native_sparse_indices(
-                            solver.workspace.coefficient_buffer[ilmi],
-                        )',
-                        TT,
-                    )
-                    lbt = lbt + k*n
-                end
-            end
-            # end
+        if isnothing(halpha.cg_preconditioner)
+            halpha.cg_preconditioner =
+                make_preconditioner(halpha, solver.workspace)
+        end
 
-            @timeit solver.to "prec4" begin
-                ldiv!(solved_t, halpha.AAAATtau_fact, t)
-                mul!(S, t', solved_t)
-            end
-        else #fast formula
+        if has_rank_one_formula(halpha)
             # Reuse the application's scratch; y_buffer holds the live RHS.
             weights = halpha.cg_preconditioner.AAAAinvx
-            preconditioner_weights!(
-                weights,
-                isnothing(halpha.AAAATtau) ? halpha.AAAATtau_fact.diag :
-                halpha.AAAATtau,
-            )
-
+            weights .= sqrt.(1 ./ halpha.AAAATtau_fact.diag)
             S = prec_alpha_S!(solver, halpha, weights)
+        else
+            S = structured_S!(solver, halpha)
         end
 
         # Schur complement for the SMW formula
@@ -1169,6 +1389,7 @@ function MyM{T,M,F,C}(
        workspace.Z === Z
         workspace.AAAATtau_fact = AAAATtau_fact
         workspace.cholS = cholS
+        workspace.corrections = 0
         return workspace
     end
     if !isnothing(workspace)
@@ -1187,6 +1408,8 @@ function MyM{T,M,F,C}(
             workspace.chunk,
             workspace.xx,
             workspace.yy,
+            workspace.y,
+            0,
         )
     end
     nvar = model.model.meta.nvar
@@ -1205,13 +1428,15 @@ function MyM{T,M,F,C}(
         [zeros(T, size(u)) for u in Umat],
         [zeros(T, size(u, 1)) for u in Umat],
         [zeros(T, size(z)) for z in Z],
+        zeros(T, sizeS),
+        0,
     )
 end
 
 function prec_alpha_S!(solver::MySolver{T}, halpha, weights) where {T}
     @timeit solver.to "prec3" begin
         sizeS = sum(length, halpha.Umat; init = 0)
-        t, S, _ = cg_assembly!(halpha, T, solver.model.meta.ncon, sizeS)
+        t, S = cg_assembly!(halpha, T, solver.model.meta.ncon, sizeS)
         blocks = cg_rank_one!(halpha, solver.workspace)
         offset = 0
         for i in LRO.matrix_indices(solver.model)
@@ -1232,21 +1457,188 @@ function prec_alpha_S!(solver::MySolver{T}, halpha, weights) where {T}
     return S
 end
 
-function (t::MyM)(Mx::Vector{T}, x::Vector{T}) where {T}
-    ldiv!(t.AAAAinvx, t.AAAATtau_fact, x)
+# `S = V' * (AAAATtau \ V)` where the block of `V` of matrix `i` is
+# `A_i' * (U_i ⊗ Z_i) = B_i * (I ⊗ Z_i)` with `B_i = A_i' * (U_i ⊗ I)`.
+# `B_i` is as sparse as `A_i`, unlike `V`, so `V` is not formed.
+function structured_S!(solver::MySolver{T}, halpha) where {T}
+    @timeit solver.to "prec4" begin
+        nvar = solver.model.meta.ncon
+        sizeS = sum(length, halpha.Umat; init = 0)
+        _, S = cg_assembly!(halpha, T, nvar, sizeS)
+        B = low_rank_factor(solver.workspace, halpha.Umat, nvar)
+        gram_solve!(S, halpha.AAAATtau_fact, B)
+        offset = 0
+        for i in eachindex(halpha.Umat)
+            n, k = size(halpha.Umat[i])
+            Z = LowerTriangular(halpha.Z[i])
+            for _ in 1:k
+                block = (offset+1):(offset+n)
+                rmul!(view(S, :, block), Z)
+                lmul!(Z', view(S, block, :))
+                offset += n
+            end
+        end
+    end
+    return S
+end
+
+# The matrix `[A_1' * (U_1 ⊗ I) A_2' * (U_2 ⊗ I) ...]`
+function low_rank_factor(workspace, Umat::Vector{Matrix{T}}, nvar) where {T}
+    rows, cols, vals = Int[], Int[], T[]
+    offset = 0
+    for i in eachindex(Umat)
+        U = Umat[i]
+        n, k = size(U)
+        if k > 0
+            entries, constraints, coefficients =
+                findnz(workspace.coefficient_buffer[i])
+            for j in 1:k, l in eachindex(entries)
+                q, p = divrem(Int(entries[l]) - 1, n)
+                push!(rows, constraints[l])
+                push!(cols, offset + (j - 1) * n + p + 1)
+                push!(vals, coefficients[l] * U[q+1, j])
+            end
+        end
+        offset += n * k
+    end
+    return sparse(rows, cols, vals, Int(nvar), offset)
+end
+
+# S = B' * (F \ B)
+function gram_solve!(S, F::Diagonal, B)
+    X = copy(B)
+    rows, values = rowvals(X), nonzeros(X)
+    for l in eachindex(rows)
+        values[l] /= sqrt(F.diag[rows[l]])
+    end
+    return gram!(S, X)
+end
+
+function gram_solve!(S, F::SparseArrays.CHOLMOD.Factor, B)
+    return gram!(S, sparse_forward_solve(sparse(F.L), invperm(F.p), B))
+end
+
+gram_solve!(S, F, B) = mul!(S, B', F \ Matrix(B))
+
+# `L \ B[p, :]` where `L` is a sparse Cholesky factor and `ip` is the inverse of
+# the permutation `p`. CHOLMOD needs a time proportional to the number of
+# nonzeros of `L` for each column, even when the result is very sparse.
+function sparse_forward_solve(L, ip, B::SparseMatrixCSC{T}) where {T}
+    n = size(L, 1)
+    Lr, Lv = rowvals(L), nonzeros(L)
+    # The rows of `L` are sorted, so the diagonal entry is the first one of its
+    # column and the second one is the parent in the elimination tree.
+    parent = map(axes(L, 2)) do j
+        range = nzrange(L, j)
+        return length(range) > 1 ? Int(Lr[range[2]]) : 0
+    end
+    x = zeros(T, n)
+    mark = zeros(Int, n)
+    # The nonzeros of a column are the ancestors of the ones of `B`. `order`
+    # has them in topological order in its last entries.
+    order, path = zeros(Int, n), zeros(Int, n)
+    colptr = ones(Int, size(B, 2) + 1)
+    rows, values = Int[], T[]
+    sizehint!(rows, 4 * nnz(B))
+    sizehint!(values, 4 * nnz(B))
+    for c in axes(B, 2)
+        top = n + 1
+        for l in nzrange(B, c)
+            i = ip[rowvals(B)[l]]
+            x[i] = nonzeros(B)[l]
+            len = 0
+            while i != 0 && mark[i] != c
+                mark[i] = c
+                len += 1
+                path[len] = i
+                i = parent[i]
+            end
+            while len > 0
+                top -= 1
+                order[top] = path[len]
+                len -= 1
+            end
+        end
+        for o in top:n
+            j = order[o]
+            range = nzrange(L, j)
+            xj = x[j] / Lv[first(range)]
+            x[j] = zero(T)
+            for l in (first(range)+1):last(range)
+                @inbounds x[Lr[l]] -= Lv[l] * xj
+            end
+            push!(rows, j)
+            push!(values, xj)
+        end
+        colptr[c+1] = length(rows) + 1
+    end
+    # The rows are not sorted, `gram!` does not need it.
+    return SparseMatrixCSC(n, size(B, 2), colptr, rows, values)
+end
+
+# `S = X' * X` as a sum over the rows of `X`. The ones that are almost dense are
+# grouped to use BLAS.
+function gram!(S::Matrix{T}, X::SparseMatrixCSC{T}) where {T}
+    m, n = size(X)
+    # Transpose `X` to access its rows, which gives sorted column indices.
+    ptr = zeros(Int, m + 1)
+    for i in rowvals(X)
+        ptr[i+1] += 1
+    end
+    ptr[1] = 1
+    cumsum!(ptr, ptr)
+    next = ptr[1:m]
+    cols, values = Vector{Int}(undef, nnz(X)), Vector{T}(undef, nnz(X))
+    for c in 1:n, l in nzrange(X, c)
+        i = rowvals(X)[l]
+        cols[next[i]] = c
+        values[next[i]] = nonzeros(X)[l]
+        next[i] += 1
+    end
+    fill!(S, zero(T))
+    dense = findall(i -> 5 * (ptr[i+1] - ptr[i]) > n, 1:m)
+    for chunk in Iterators.partition(dense, 512)
+        block = zeros(T, length(chunk), n)
+        for (r, i) in enumerate(chunk), l in ptr[i]:(ptr[i+1]-1)
+            block[r, cols[l]] = values[l]
+        end
+        mul!(S, block', block, one(T), one(T))
+    end
+    # Only the upper triangle is updated by the sparse rows.
+    for i in 1:m
+        range = ptr[i]:(ptr[i+1]-1)
+        5 * length(range) > n && continue
+        for b in range
+            c, v = cols[b], values[b]
+            @inbounds @simd ivdep for a in first(range):b
+                S[cols[a], c] += values[a] * v
+            end
+        end
+    end
+    LinearAlgebra.copytri!(S, 'U')
+    return S
+end
+
+# The preconditioner is `P = D + V * V'` where `D` is `AAAATtau` and `V` has one
+# block of columns `A_i' * (U_i ⊗ Z_i)` per matrix.
+# Set `t.y33 = V' * x`, up to the sign of the native Jacobian. This sign cancels
+# with the one of its adjoint in `low_rank_product!`.
+function low_rank_adjoint!(t::MyM, x)
     offset = 0
     for mat_idx in LRO.matrix_indices(t.model)
         i = mat_idx.value
-        # The signs of the native Jacobian and its adjoint below cancel.
-        y22 = LRO.unsafe_jprod(t.model, t.AAAAinvx, mat_idx)
+        y22 = LRO.unsafe_jprod(t.model, x, mat_idx)
         # U is thin: preserve the cheaper right-first multiplication order.
         mul!(t.AyU[i], y22, t.Umat[i])
         mul!(t.chunk[i], t.Z[i]', t.AyU[i])
         copyto!(t.y33, offset + 1, t.chunk[i], 1, length(t.chunk[i]))
         offset += length(t.chunk[i])
     end
-    ldiv!(t.cholS, t.y33)
+    return
+end
 
+# Set `t.yy2 = V * t.y33`, up to the same sign as in `low_rank_adjoint!`.
+function low_rank_product!(t::MyM{T}) where {T}
     fill!(t.yy2, zero(T))
     offset = 0
     for mat_idx in LRO.matrix_indices(t.model)
@@ -1263,9 +1655,80 @@ function (t::MyM)(Mx::Vector{T}, x::Vector{T}) where {T}
         end
         LRO.add_jtprod!(t.model, t.yy[i], t.yy2, mat_idx)
     end
+    return
+end
+
+# Mx -= D \ (V * t.y33). The vector that is subtracted is left in `t.yyy2`.
+function subtract_low_rank!(Mx, t::MyM)
+    low_rank_product!(t)
     ldiv!(t.yyy2, t.AAAATtau_fact, t.yy2)
-    @. Mx = t.AAAAinvx - t.yyy2
+    Mx .-= t.yyy2
+    return
+end
+
+# SMW formula: `y = S \ (V' * (D \ x))` with `S = I + V' * (D \ V)`, and then
+# `P \ x = D \ (x - V * y)`.
+function smw!(Mx, t::MyM, x)
+    ldiv!(t.AAAAinvx, t.AAAATtau_fact, x)
+    low_rank_adjoint!(t, t.AAAAinvx)
+    ldiv!(t.cholS, t.y33)
+    copyto!(t.y, t.y33)
+    copyto!(Mx, t.AAAAinvx)
+    subtract_low_rank!(Mx, t)
+    return
+end
+
+# `Mx` is the scaled residual, and `y` the solution, of a least squares problem
+# whose normal equations have the matrix `S`. When `S` is ill-conditioned, `Mx`
+# is much smaller than the terms of the difference that defines it, so its
+# relative error is large. The exact solution satisfies `y = V' * Mx`. Unlike
+# `x - P * Mx`, the residual of this equation is accurate, so it can be used to
+# correct `y` and `Mx`.
+function correct_smw!(Mx, t::MyM)
+    low_rank_adjoint!(t, Mx)
+    t.y33 .-= t.y
+    ldiv!(t.cholS, t.y33)
+    t.y .+= t.y33
+    subtract_low_rank!(Mx, t)
+    return
+end
+
+function (t::MyM)(Mx::Vector{T}, x::Vector{T}) where {T}
+    smw!(Mx, t, x)
+    for _ in 1:t.corrections
+        correct_smw!(Mx, t)
+    end
     return Mx
+end
+
+set_corrections!(::Any, x, Mx) = nothing
+
+# Choose the number of corrections as the one needed for `V * V' * x`, where `x`
+# is the right-hand side of the linear system, as the cancellation occurs in the
+# range of `V`. The number is then the same in every CG iteration, so that the
+# preconditioner is a linear operator. Relative errors well below one already
+# slow down CG, hence the tolerance. `Mx` is overwritten.
+function set_corrections!(t::MyM{T}, x, Mx) where {T}
+    t.corrections = 0
+    isempty(t.y) && return
+    low_rank_adjoint!(t, x)
+    low_rank_product!(t)
+    smw!(Mx, t, t.yy2)
+    previous = T(Inf)
+    for k in 0:MAX_CORRECTIONS
+        correct_smw!(Mx, t)
+        # Relative error after `k` corrections
+        change = norm(t.yyy2) / norm(Mx)
+        if !(change < previous)
+            # The corrections stagnate or diverge. Only keep them if they help.
+            t.corrections = previous < 0.01 ? k - 1 : 0
+            return
+        end
+        t.corrections = k
+        change <= 10 * sqrt(eps(T)) && return
+        previous = change
+    end
+    return
 end
 
 end #module

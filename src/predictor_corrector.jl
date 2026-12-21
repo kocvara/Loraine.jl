@@ -2,7 +2,8 @@ using ConjugateGradients
 using GenericLinearAlgebra
 
 # Fill `chol_work` with the identity and store its (trivial) Cholesky, so that
-# `cholBBBB` stays a valid `Cholesky` even on the give-up path (status = 3).
+# `cholBBBB` stays a valid `Cholesky` even on the give-up path
+# (status 3 or 5).
 function set_identity_chol!(solver::MySolver)
     fill!(solver.chol_work, 0)
     view(solver.chol_work, diagind(solver.chol_work)) .= 1
@@ -10,11 +11,63 @@ function set_identity_chol!(solver::MySolver)
     return
 end
 
+# If `S = C - A'y - Rd ⪰ 0`, every feasible `X` satisfies
+# `b'y = ⟨A'y, X⟩ <= (norm(C) + norm(Rd)) * norm(X)`. So if this returns `true`,
+# `norm(X) >= 1000 * norm(b)`: there is probably no feasible `X`, and `b'y` is
+# unbounded along `y`. In addition, the two objective values have to differ, as
+# they are close to each other near the solution of a bounded problem.
+function is_unbounded_direction(solver::MySolver)
+    model = solver.model
+    dobj = LRO.dual_obj(model, solver.y)
+    pobj = NLPModels.obj(model, solver.X)
+    C_norm = norm(LRO.grad(model, LRO.ScalarIndex))
+    for i in LRO.matrix_indices(model)
+        C_norm = hypot(C_norm, norm(LRO.grad(model, i)))
+    end
+    violation = (C_norm + norm(solver.Rd)) * norm(LRO.cons_constant(model))
+    return dobj > 0 && pobj < dobj / 2 && violation <= 1e-3 * dobj
+end
+
+# The linear system also becomes hard to solve for unbounded problems, so check
+# whether the last iterate shows it before reporting a numerical failure. The
+# callers do not take the step, so that this iterate is returned.
+function give_up!(solver::MySolver, reason)
+    solver.status = is_unbounded_direction(solver) ? 3 : 5
+    if solver.verb > 0
+        if solver.status == 3
+            @warn("$reason, problem probably unbounded (stopping status = 3)")
+        else
+            @warn("$reason, giving up (stopping status = 5)")
+        end
+    end
+    return
+end
+
+function give_up_schur!(solver::MySolver, reason)
+    give_up!(solver, reason)
+    set_identity_chol!(solver)
+    return
+end
+
+# The CG residual becomes primal infeasibility, but `tol_cg` is relative to
+# `norm(h)`, which grows as the iterates approach the boundary of the cone. The
+# residual only needs to be small compared to the current DIMACS error, so it is
+# not reduced to the level of `eDIMACS` before the last iterations.
+function cg_tolerance(solver::MySolver{T}, h) where {T}
+    # `solver.err` is not available before the end of the first iteration
+    solver.iter <= 1 && return solver.tol_cg
+    b = LRO.cons_constant(solver.model)
+    error = max(solver.eDIMACS, T(sum(abs, solver.err)) / 100)
+    target = error * (1 + norm(b)) / 10
+    return min(solver.tol_cg, max(target / norm(h), 4 * eps(T)))
+end
+
 function solve_cg(solver, A, h, M)
     # ConjugateGradients requires these keyword types on both architectures.
-    tol = Float64(solver.tol_cg)
+    tol = Float64(cg_tolerance(solver, h))
     max_iter = Int64(10000)
     direction = solver.dely
+    set_corrections!(M, h, direction)
     fill!(direction, 0)
     exit_code, num_iters = cg!(
         A,
@@ -45,7 +98,10 @@ function solve_cg(solver, A, h, M)
         )
         num_iters += retry_iters
         if exit_code < 0
-            error("CG failed without preconditioning (exit code $exit_code)")
+            give_up!(
+                solver,
+                "CG failed without preconditioning (exit code $exit_code)",
+            )
         end
     end
     # CG's zero counts use native Int, but its loop counts use Int64.
@@ -124,11 +180,7 @@ function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
             icount = 0
             solver.regcount += 1
             if solver.regcount > 5
-                if solver.verb > 0
-                    @warn("too many regularizations of H, giving up")
-                end
-                set_identity_chol!(solver)
-                solver.status = 3
+                give_up_schur!(solver, "too many regularizations of H")
                 return
             end
             while true
@@ -139,11 +191,7 @@ function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
                 issuccess(chol) && break
                 icount += 1
                 if icount > 1000
-                    if solver.verb > 0
-                        @warn("H cannot be made positive definite, giving up")
-                    end
-                    set_identity_chol!(solver)
-                    solver.status = 3
+                    give_up_schur!(solver, "H cannot be made positive definite")
                     return
                 end
             end
@@ -155,7 +203,15 @@ function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
         if solver.preconditioner == 0
             M = MyM_no(solver.to)
         elseif solver.preconditioner == 1
-            Prec_for_CG_tilS_prep(solver, halpha)
+            # The factorizations fail if the scaling matrices are numerically
+            # singular, e.g., for unbounded problems.
+            try
+                Prec_for_CG_tilS_prep(solver, halpha)
+            catch err
+                err isa PosDefException || rethrow()
+                give_up!(solver, "the preconditioner cannot be factorized")
+                return
+            end
             M = make_preconditioner(halpha, solver.workspace)
             halpha.cg_preconditioner = M
         elseif solver.preconditioner == 2 || solver.preconditioner == 4
@@ -169,6 +225,7 @@ function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
 
         solver.cg_iter_pre += num_iters
         solver.cg_iter_tot += num_iters
+        exit_code < 0 && return
     end
 
     # @timeit solver.to "find step predictor" begin
@@ -267,6 +324,7 @@ function corrector(solver::MySolver{T}, halpha) where {T}
         end
         solver.cg_iter_cor += num_iters
         solver.cg_iter_tot += num_iters
+        exit_code < 0 && return
     end
 
     # find delX, delS

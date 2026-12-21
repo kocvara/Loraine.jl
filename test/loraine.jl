@@ -262,11 +262,88 @@ end
     solver.regcount = 5
     workspace = solver.chol_work
     Loraine.Solvers.predictor(solver, halpha)
-    @test solver.status == 3
+    @test solver.status == 5
     @test solver.regcount == 6
     @test iszero(solver.BBBB)
     @test solver.cholBBBB.factors === workspace
     @test Matrix(solver.cholBBBB) ≈ Matrix{Float64}(I, 2, 2)
+
+    # The step is not taken, so that the last iterate is returned.
+    solver, halpha = singular_schur_solver()
+    solver.regcount = 5
+    X, S, y = copy(solver.X), copy(solver.S), copy(solver.y)
+    Loraine.Solvers.myIPstep(solver, halpha)
+    @test solver.status == 5
+    @test solver.X == X
+    @test solver.S == S
+    @test solver.y == y
+end
+
+@testset "Unboundedness when the linear system cannot be solved" begin
+    # maximize y s.t. [1 0; 0 1] - y * A ⪰ 0
+    for (a, unbounded) in ((-1.0, true), (1.0, false))
+        LS = Loraine.Solvers
+        LRO = LS.LRO
+        A = sparse([1], [1], [a], 2, 2)
+        model = LRO.DualModel(
+            [sparse(Matrix{Float64}(I, 2, 2))],
+            reshape([A], 1, 1),
+            [1.0],
+            SparseVector{Float64,Int64}(spzeros(0)),
+            SparseMatrixCSC{Float64,Int64}(spzeros(1, 0)),
+            Int64[2],
+        )
+        state = LS.Solver{Float64}(model; kit = 0, verb = 0)
+        solver, halpha = state.solver, state.halpha
+        solver.to = LS.TimerOutput()
+        LS.setup_solver(solver, halpha)
+        LS.initial_point(solver)
+        # `Rd` is the error of `S = C - A'y`.
+        solver.y .= 1e6
+        fill!(solver.X, 0)
+        fill!(solver.Rd, 0)
+        if !unbounded
+            # The slack is not positive semidefinite so `Rd` cannot be small.
+            solver.Rd[LRO.MatrixIndex(1)][1, 1] = -1e6
+        end
+        LS.give_up_schur!(solver, "test")
+        @test solver.status == (unbounded ? 3 : 5)
+        # CG fails for an indefinite operator.
+        solver.status = 0
+        _, exit_code, _ = LS.solve_cg(
+            solver,
+            (out, x) -> out .= .-x,
+            [1.0],
+            LS.MyM_no(solver.to),
+        )
+        @test exit_code < 0
+        @test solver.status == (unbounded ? 3 : 5)
+        # A small objective does not show anything.
+        solver.y .= 1
+        LS.give_up_schur!(solver, "test")
+        @test solver.status == 5
+    end
+end
+
+@testset "Preconditioner that cannot be factorized" begin
+    LS = Loraine.Solvers
+    model = Loraine.loraine(THETA1, Dict("verb" => 0, "kit" => 1))
+    state = unsafe_backend(model).solver
+    solver, halpha = state.solver, state.halpha
+    solver.to = LS.TimerOutput()
+    LS.setup_solver(solver, halpha)
+    LS.initial_point(solver)
+    LS.find_mu(solver)
+    LS.prepare_W(solver)
+    # `2W - U * U'` is not positive definite.
+    W = solver.W[LS.LRO.MatrixIndex(1)].matrix
+    W .= -Matrix(I, size(W)...)
+    X, S, y = copy(solver.X), copy(solver.S), copy(solver.y)
+    LS.predictor(solver, halpha)
+    @test solver.status == 5
+    @test solver.X == X
+    @test solver.S == S
+    @test solver.y == y
 end
 
 @testset "Newton scratch across multiple PSD blocks" begin
@@ -445,12 +522,103 @@ end
         @test A * direction ≈ rhs
     end
     indefinite_operator = (out, x) -> mul!(out, -A, x)
-    @test_throws ErrorException Loraine.Solvers.solve_cg(
+    @test solver.status == 0
+    _, exit_code, _ = Loraine.Solvers.solve_cg(
         solver,
         indefinite_operator,
         b,
         Loraine.Solvers.MyM_no(solver.to),
     )
+    @test exit_code < 0
+    @test solver.status == 5
+end
+
+@testset "CG failure keeps the last iterate" begin
+    LS = Loraine.Solvers
+    # CG cannot reach the tolerance -1 so it fails: in the predictor if the
+    # tolerance is set before the iteration, otherwise in the corrector.
+    for in_corrector in (false, true)
+        model = Loraine.loraine(THETA1, Dict("verb" => 0, "kit" => 1))
+        state = unsafe_backend(model).solver
+        solver, halpha = state.solver, state.halpha
+        solver.to = LS.TimerOutput()
+        LS.setup_solver(solver, halpha)
+        LS.initial_point(solver)
+        X, S, y = copy(solver.X), copy(solver.S), copy(solver.y)
+        # The first iteration uses `tol_cg` as it is.
+        solver.iter = 0
+        solver.cg_iter_pre = solver.cg_iter_cor = 0
+        if in_corrector
+            solver.iter = 1
+            LS.find_mu(solver)
+            LS.prepare_W(solver)
+            LS.predictor(solver, halpha)
+            LS.sigma_update(solver)
+            @test solver.status == 0
+            solver.tol_cg = -1.0
+            LS.corrector(solver, halpha)
+            @test solver.cg_iter_cor > 0
+        else
+            solver.tol_cg = -1.0
+            LS.myIPstep(solver, halpha)
+            @test solver.cg_iter_pre > 0
+            @test solver.cg_iter_cor == 0
+        end
+        @test solver.status == 5
+        @test solver.X == X
+        @test solver.S == S
+        @test solver.y == y
+    end
+end
+
+@testset "CG failure is returned as a status" begin
+    model = read_from_file(THETA1)
+    set_optimizer(model, Loraine.Optimizer)
+    set_silent(model)
+    set_attribute(model, "kit", 1)
+    # CG cannot reach a negative tolerance.
+    set_attribute(model, "tol_cg", -1.0)
+    set_attribute(model, "tol_cg_min", -1.0)
+    optimize!(model)
+    @test termination_status(model) == MOI.INTERRUPTED
+    @test all(isfinite, value.(all_variables(model)))
+    @test isfinite(objective_value(model))
+end
+
+@testset "CG tolerance accounts for the size of the right-hand side" begin
+    LS = Loraine.Solvers
+    solver, _ = singular_schur_solver()
+    solver.tol_cg = 1e-3
+    solver.eDIMACS = 1e-6
+    target = 1e-7 * (1 + norm(Loraine.LRO.cons_constant(solver.model)))
+    # The DIMACS error is not known in the first iteration.
+    solver.iter = 1
+    solver.err = ntuple(_ -> NaN, 6)
+    @test LS.cg_tolerance(solver, [1e6, 0.0]) == solver.tol_cg
+    # The residual follows the current error, which may have negative terms.
+    solver.iter = 2
+    solver.err = (1e-2, 0.0, 0.0, 0.0, -1e-2, 0.0)
+    @test LS.cg_tolerance(solver, [1e6, 0.0]) ≈ 200 * target / 1e6
+    # Close to the solution, it follows `eDIMACS`.
+    solver.err = ntuple(_ -> 1e-7, 6)
+    @test (@inferred LS.cg_tolerance(solver, zeros(2))) == solver.tol_cg
+    @test LS.cg_tolerance(solver, [1e-6, 0.0]) == solver.tol_cg
+    @test LS.cg_tolerance(solver, [1e6, 0.0]) ≈ target / 1e6
+    @test LS.cg_tolerance(solver, [1e30, 0.0]) == 4 * eps()
+
+    # Enough distinct eigenvalues that CG needs many iterations.
+    n = 50
+    solver.dely = zeros(n)
+    solver.cg_data = LS.CGData(n, Float64)
+    A = Diagonal(collect(range(1.0, 100.0, n)))
+    h = fill(1e5, n)
+    direction, _, _ = LS.solve_cg(
+        solver,
+        (out, x) -> mul!(out, A, x),
+        h,
+        LS.MyM_no(solver.to),
+    )
+    @test norm(A * direction - h) <= 2 * target
 end
 
 @testset "Scaling uses only right singular vectors" begin
@@ -530,4 +698,116 @@ end
     @test solver.S[i] == S
     @test LS.LRO.eigmin!(solver.eigen_workspaces[i.value], solver.X[i]) ≈ -2
     @test cone_allocations(solver.eigen_workspaces[i.value], solver.X[i]) == 0
+end
+
+# min -x₁ - x₂ over the disk of radius 1 and `scale * (1 - 2x₁) >= 0` times a
+# 2x2 matrix, so the coefficients of the second block are large.
+function badly_scaled_model(T, scale)
+    LRO = Loraine.LRO
+    disk = [T[1 0; 0 1], T[-1 0; 0 1], T[0 -1; -1 0]]
+    half = [scale * T[1 0; 0 1], scale * T[2 0; 0 2], zeros(T, 2, 2)]
+    C = [sparse(disk[1]), sparse(half[1])]
+    A = [sparse(M[j]) for M in (disk, half), j in 2:3]
+    return LRO.Model(
+        C,
+        A,
+        T[1, 1],
+        spzeros(T, 0),
+        spzeros(T, 2, 0),
+        [2, 2];
+        objective_constant = T(3),
+    )
+end
+
+@testset "Scaling of the matrices" begin
+    LS = Loraine.Solvers
+    LRO = Loraine.LRO
+    @testset "Factors" begin
+        # The matrices share the variables so only the matrices are scaled
+        scaling = LS.Scaling(badly_scaled_model(Float64, 100.0))
+        @test scaling.blocks ≈ [1, 1 / 200]
+        @test scaling.variables == ones(2)
+        # Each matrix has its variable, with coefficients 1 and 50 in the
+        # linear constraint
+        one_by_one(value) = sparse([1], [1], [value], 1, 1)
+        model = LRO.Model(
+            [one_by_one(1.0), one_by_one(1.0)],
+            [one_by_one(i == j ? -1.0 : 0.0) for i in 1:2, j in 1:2],
+            [-1.0, -1.0],
+            sparsevec([-1.0]),
+            sparse([-1.0; -50.0;;]),
+            [1, 1],
+        )
+        scaling = LS.Scaling(model)
+        @test scaling.blocks ≈ [1, 50]
+        @test scaling.variables ≈ [1, 1 / 50]
+        scaled = LS.scale(model, scaling)
+        @test typeof(scaled) == typeof(model)
+        @test -scaled.jacobian ≈ [-1 -1; -1 0; 0 -1]
+        @test scaled.constant ≈ [-1, 1, 50]
+        # The original problem is not modified
+        @test model.C_lin == sparse([-1.0; -50.0;;])
+    end
+    @testset "Low-rank coefficients" begin
+        factor = [1.0, 2.0]
+        for A in (
+            LRO.Factorization(factor, 3.0),
+            LRO.Factorization(reshape(factor, 2, 1), [3.0]),
+        )
+            scaled = LS._scale(A, 2.0)
+            @test typeof(scaled) == typeof(A)
+            @test scaled ≈ 6 * factor * factor'
+            @test A ≈ 3 * factor * factor'
+        end
+    end
+    @testset "Solution $T kit=$kit" for T in (Float64, Float64x2), kit in 0:1
+        model = badly_scaled_model(T, T(100))
+        solver = LS.Solver{T}(model; kit, verb = 0, scaling = 1)
+        LS.SolverCore.solve!(solver, model)
+        stats = solver.stats
+        @test stats.status == :first_order
+        @test stats.solution ≈ [1 / 2, sqrt(3) / 2] rtol = 1e-5
+        @test stats.objective ≈ 3 - (1 + sqrt(3)) / 2 rtol = 1e-6
+        # The conditions of the original problem, not only of the scaled one
+        x, X = stats.solution, stats.multipliers
+        NLP = LS.NLPModels
+        @test norm(NLP.grad(model, x) + NLP.jtprod(model, x, X)) < 1e-5
+        @test abs(dot(NLP.cons(model, x), X)) < 1e-5
+        if T == Float64
+            errors = LRO.errors(model, x; multipliers = X)
+            @test maximum(abs, errors) < 1e-5
+        end
+    end
+    @testset "Option" begin
+        # LowRankOpt only passes the option when solving
+        model = Loraine.loraine(THETA1, Dict("verb" => 0, "scaling" => 1))
+        @test MOI.get(model, MOI.TerminationStatus()) == MOI.OPTIMAL
+        @test MOI.get(model, MOI.ObjectiveValue()) ≈ 23 rtol = 1e-6
+        @test MOI.get(model, MOI.DualObjectiveValue()) ≈ 23 rtol = 1e-6
+        solver = model.model.optimizer.solver
+        @test solver.scaling isa LS.Scaling
+        scaled = solver.solver
+        MOI.optimize!(model)
+        @test solver.solver === scaled
+        MOI.set(model, MOI.RawOptimizerAttribute("scaling"), 0)
+        MOI.optimize!(model)
+        @test isnothing(solver.scaling)
+        @test LRO.primal_model(solver.solver.model) === solver.model
+        @test MOI.get(model, MOI.ObjectiveValue()) ≈ 23 rtol = 1e-6
+        MOI.set(model, MOI.RawOptimizerAttribute("scaling"), 2)
+        @test_throws ArgumentError MOI.optimize!(model)
+    end
+    @testset "No matrix" begin
+        model = LRO.Model(
+            SparseMatrixCSC{Float64,Int}[],
+            Matrix{SparseMatrixCSC{Float64,Int}}(undef, 0, 1),
+            [-1.0],
+            sparsevec([-1.0]),
+            sparse([-1.0;;]),
+            Int[],
+        )
+        solver = LS.Solver{Float64}(model; verb = 0, scaling = 1)
+        LS.SolverCore.solve!(solver, model)
+        @test solver.stats.solution ≈ [1] rtol = 1e-5
+    end
 end
