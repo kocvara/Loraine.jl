@@ -567,3 +567,115 @@ end
     @test LS.LRO.eigmin!(solver.eigen_workspaces[i.value], solver.X[i]) ≈ -2
     @test cone_allocations(solver.eigen_workspaces[i.value], solver.X[i]) == 0
 end
+
+# min -x₁ - x₂ over the disk of radius 1 and `scale * (1 - 2x₁) >= 0` times a
+# 2x2 matrix, so the coefficients of the second block are large.
+function badly_scaled_model(T, scale)
+    LRO = Loraine.LRO
+    disk = [T[1 0; 0 1], T[-1 0; 0 1], T[0 -1; -1 0]]
+    half = [scale * T[1 0; 0 1], scale * T[2 0; 0 2], zeros(T, 2, 2)]
+    C = [sparse(disk[1]), sparse(half[1])]
+    A = [sparse(M[j]) for M in (disk, half), j in 2:3]
+    return LRO.Model(
+        C,
+        A,
+        T[1, 1],
+        spzeros(T, 0),
+        spzeros(T, 2, 0),
+        [2, 2];
+        objective_constant = T(3),
+    )
+end
+
+@testset "Scaling of the matrices" begin
+    LS = Loraine.Solvers
+    LRO = Loraine.LRO
+    @testset "Factors" begin
+        # The matrices share the variables so only the matrices are scaled
+        scaling = LS.Scaling(badly_scaled_model(Float64, 100.0))
+        @test scaling.blocks ≈ [1, 1 / 200]
+        @test scaling.variables == ones(2)
+        # Each matrix has its variable, with coefficients 1 and 50 in the
+        # linear constraint
+        one_by_one(value) = sparse([1], [1], [value], 1, 1)
+        model = LRO.Model(
+            [one_by_one(1.0), one_by_one(1.0)],
+            [one_by_one(i == j ? -1.0 : 0.0) for i in 1:2, j in 1:2],
+            [-1.0, -1.0],
+            sparsevec([-1.0]),
+            sparse([-1.0; -50.0;;]),
+            [1, 1],
+        )
+        scaling = LS.Scaling(model)
+        @test scaling.blocks ≈ [1, 50]
+        @test scaling.variables ≈ [1, 1 / 50]
+        scaled = LS.scale(model, scaling)
+        @test typeof(scaled) == typeof(model)
+        @test -scaled.jacobian ≈ [-1 -1; -1 0; 0 -1]
+        @test scaled.constant ≈ [-1, 1, 50]
+        # The original problem is not modified
+        @test model.C_lin == sparse([-1.0; -50.0;;])
+    end
+    @testset "Low-rank coefficients" begin
+        factor = [1.0, 2.0]
+        for A in (
+            LRO.Factorization(factor, 3.0),
+            LRO.Factorization(reshape(factor, 2, 1), [3.0]),
+        )
+            scaled = LS._scale(A, 2.0)
+            @test typeof(scaled) == typeof(A)
+            @test scaled ≈ 6 * factor * factor'
+            @test A ≈ 3 * factor * factor'
+        end
+    end
+    @testset "Solution $T kit=$kit" for T in (Float64, Float64x2), kit in 0:1
+        model = badly_scaled_model(T, T(100))
+        solver = LS.Solver{T}(model; kit, verb = 0, scaling = 1)
+        LS.SolverCore.solve!(solver, model)
+        stats = solver.stats
+        @test stats.status == :first_order
+        @test stats.solution ≈ [1 / 2, sqrt(3) / 2] rtol = 1e-5
+        @test stats.objective ≈ 3 - (1 + sqrt(3)) / 2 rtol = 1e-6
+        # The conditions of the original problem, not only of the scaled one
+        x, X = stats.solution, stats.multipliers
+        NLP = LS.NLPModels
+        @test norm(NLP.grad(model, x) + NLP.jtprod(model, x, X)) < 1e-5
+        @test abs(dot(NLP.cons(model, x), X)) < 1e-5
+        if T == Float64
+            errors = LRO.errors(model, x; multipliers = X)
+            @test maximum(abs, errors) < 1e-5
+        end
+    end
+    @testset "Option" begin
+        # LowRankOpt only passes the option when solving
+        model = Loraine.loraine(THETA1, Dict("verb" => 0, "scaling" => 1))
+        @test MOI.get(model, MOI.TerminationStatus()) == MOI.OPTIMAL
+        @test MOI.get(model, MOI.ObjectiveValue()) ≈ 23 rtol = 1e-6
+        @test MOI.get(model, MOI.DualObjectiveValue()) ≈ 23 rtol = 1e-6
+        solver = model.model.optimizer.solver
+        @test solver.scaling isa LS.Scaling
+        scaled = solver.solver
+        MOI.optimize!(model)
+        @test solver.solver === scaled
+        MOI.set(model, MOI.RawOptimizerAttribute("scaling"), 0)
+        MOI.optimize!(model)
+        @test isnothing(solver.scaling)
+        @test LRO.primal_model(solver.solver.model) === solver.model
+        @test MOI.get(model, MOI.ObjectiveValue()) ≈ 23 rtol = 1e-6
+        MOI.set(model, MOI.RawOptimizerAttribute("scaling"), 2)
+        @test_throws ArgumentError MOI.optimize!(model)
+    end
+    @testset "No matrix" begin
+        model = LRO.Model(
+            SparseMatrixCSC{Float64,Int}[],
+            Matrix{SparseMatrixCSC{Float64,Int}}(undef, 0, 1),
+            [-1.0],
+            sparsevec([-1.0]),
+            sparse([-1.0;;]),
+            Int[],
+        )
+        solver = LS.Solver{Float64}(model; verb = 0, scaling = 1)
+        LS.SolverCore.solve!(solver, model)
+        @test solver.stats.solution ≈ [1] rtol = 1e-5
+    end
+end

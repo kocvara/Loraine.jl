@@ -11,6 +11,7 @@ preconditioner  # 0...no; 1...H_alpha; 2...H_beta; 4...hybrid [1]
 erank           # estimated rank, or a vector with one rank per matrix [1]
 erank_tol       # if positive, choose the rank of each matrix, with erank as maximum [0.0]
 aamat           # 0..A^TA; 1..diag(A^TA); 2..identity [2]
+scaling         # 1..scale the matrices to coefficients of similar size; 0..no scaling [0]
 verb            # 2..full output; 1..short output; 0..no output [1]
 initpoint       # 0..Loraine heuristics, 1..SDPT3-like heuristics [0]
 timing          # 1..yes, 0..no
@@ -45,6 +46,11 @@ matrix are chosen with the `"dense_condition"` option of
 - `erank_tol` (only used when `kit = 1` and `preconditioner` is 1, or 4 after its switch to 1)
     - if positive, the rank used for each matrix is, at each iteration, the number of eigenvalues of its scaling matrix larger than `erank_tol` times the smallest one, but at most `erank`; `10` is a reasonable value
     - the preconditioner factorizes a matrix of order `sum(n_i * rank_i)`, where `n_i` are the matrix sizes; if this exceeds the number of variables, the direct solver is cheaper, so do not set `erank` too large
+
+- `scaling`
+    - recommended with `kit = 1` for problems with several matrices whose coefficients have different sizes, such as moment relaxations with localizing matrices: it can reduce the number of CG iterations several times, and the result no longer depends on the factor by which a constraint `g(x) >= 0` is multiplied
+    - it has no effect on problems with one matrix, and may need more CG iterations for other problems
+    - the solution, multipliers and objective are those of the original problem, but the iterations, including the errors compared to `eDIMACS`, are those of the scaled one
 
 - `timing` is not used when Loraine is called from JuMP
 

@@ -273,27 +273,88 @@ function Halpha(solver::MySolver{T,M,W}) where {T,M,W}
     return Halpha{T,W,F}(solver.kit)
 end
 
-struct Solver{T,S,H} <: SolverCore.AbstractOptimizationSolver
-    model::LRO.Model{T}
+include("scaling.jl")
+
+mutable struct Solver{T,S,H} <: SolverCore.AbstractOptimizationSolver
+    const model::LRO.Model{T}
+    # `solver` and `halpha` are those of the scaled model if there is a scaling
     solver::S
     halpha::H
-    stats::SolverCore.GenericExecutionStats{T,Vector{T},Vector{T},Any}
+    scaling::Union{Nothing,Scaling{T}}
+    const stats::SolverCore.GenericExecutionStats{T,Vector{T},Vector{T},Any}
+    const dense_condition::Any
 end
 
 function Solver{T}(src::Union{LRO.Model,LRO.DualModel}; kws...) where {T}
     model = LRO.primal_model(src)
-    dual = LRO.dual_model(model)
     options = Dict(string(kw[1]) => kw[2] for kw in kws)
     stats = SolverCore.GenericExecutionStats(model)
+    scaling = nothing
+    if _use_scaling(get(options, "scaling", 0))
+        scaling = Scaling(model)
+        solver, halpha = _load(scale(model, scaling), options)
+    else
+        solver, halpha = _load(model, options)
+    end
+    dense_condition =
+        get(options, "dense_condition", LRO.default_dense_condition())
+    return Solver(model, solver, halpha, scaling, stats, dense_condition)
+end
+
+function _load(model::LRO.Model{T}, options) where {T}
+    dual = LRO.dual_model(model)
     solver, halpha = load(dual, options; T)
     solver.X = LRO.VectorizedConeVector(zeros(T, dual.meta.nvar), dual.dim)
-    solver.y = stats.solution
-    return Solver(model, solver, halpha, stats)
+    solver.y = zeros(T, model.meta.nvar)
+    return solver, halpha
+end
+
+function _use_scaling(value)
+    if !(value in (0, 1))
+        throw(ArgumentError("`scaling` must be 0 or 1, got $value"))
+    end
+    return value == 1
+end
+
+# LowRankOpt only passes the options to `solve!`, after building the solver.
+function set_scaling!(solver::Solver, value)
+    use = _use_scaling(value)
+    if use == !isnothing(solver.scaling)
+        return
+    end
+    scaling = use ? Scaling(solver.model) : nothing
+    model = use ? scale(solver.model, scaling) : solver.model
+    old = solver.solver
+    options = Dict{String,Any}("dense_condition" => solver.dense_condition)
+    solver.solver, solver.halpha = _load(model, options)
+    for field in OPTION_FIELDS
+        setproperty!(solver.solver, field, getproperty(old, field))
+    end
+    solver.scaling = scaling
+    return
 end
 
 function LRO.MOI.get(solver::Solver, ::LRO.DualSolution)
     return LRO.VectorizedConeVector(-solver.stats.multipliers, solver.model.dim)
 end
+
+# Options stored in `MySolver`
+const OPTION_FIELDS = (
+    :kit,
+    :tol_cg,
+    :tol_cg_up,
+    :tol_cg_min,
+    :eDIMACS,
+    :preconditioner,
+    :erank,
+    :erank_tol,
+    :aamat,
+    :fig_ev,
+    :verb,
+    :initpoint,
+    :timing,
+    :maxit,
+)
 
 const STATUS_MAP = [
     :unknown,
@@ -309,9 +370,18 @@ function SolverCore.solve!(
     model::NLPModels.AbstractNLPModel; # Same as `solver.model`, we can ignore
     kws...,
 )
+    start = time()
+    for kw in kws
+        if Symbol(kw[1]) == :scaling
+            set_scaling!(solver, kw[2])
+        end
+    end
+    scaling_time = time() - start
     for kw in kws
         field = Symbol(kw[1])
-        if field == :verbose
+        if field == :scaling
+            continue
+        elseif field == :verbose
             field = :verb # TODO rename to :verbose to follow NLPModels convention
         end
         value = field == :erank ? _erank(kw[2]) : kw[2]
@@ -320,18 +390,18 @@ function SolverCore.solve!(
     solver.solver.to = TimerOutput()
     solve(solver.solver, solver.halpha)
     solver.stats.status = STATUS_MAP[solver.solver.status+1]
-    SolverCore.set_objective!(
-        solver.stats,
-        NLPModels.obj(solver.model, solver.solver.y),
-    )
+    y = _unscaled_solution(solver.solver.y, solver.scaling)
+    X = _unscaled_multipliers(solver.solver.X, solver.scaling)
+    SolverCore.set_objective!(solver.stats, NLPModels.obj(solver.model, y))
+    # The scaling preserves the objective values.
     SolverCore.set_solver_specific!(
         solver.stats,
         :dual_objective,
         -NLPModels.obj(solver.solver.model, solver.solver.X),
     )
-    SolverCore.set_solution!(solver.stats, solver.solver.y)
-    SolverCore.set_constraint_multipliers!(solver.stats, -solver.solver.X.x)
-    solver.stats.elapsed_time = solver.solver.tottime
+    SolverCore.set_solution!(solver.stats, y)
+    SolverCore.set_constraint_multipliers!(solver.stats, -X.x)
+    solver.stats.elapsed_time = scaling_time + solver.solver.tottime
     solver.stats.iter = solver.solver.iter
     return
 end
@@ -350,6 +420,7 @@ const DEFAULT_OPTIONS = Dict{String,Any}(
     "erank" => 1,
     "erank_tol" => 0.0,
     "aamat" => 2,
+    "scaling" => 0,
     "fig_ev" => 0,
     "verb" => 1,
     "initpoint" => 0,
