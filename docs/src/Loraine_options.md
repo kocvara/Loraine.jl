@@ -57,3 +57,31 @@ matrix are chosen with the `"dense_condition"` option of
 - `aamat`: `1` may need fewer CG iterations than the default `2` for moment relaxations, but many more for other problems
 
 - `tol_cg, tol_cg_up`: it is not recommended to change values of these options, unless you really want to
+
+## Moment relaxations with localizing matrices
+
+The choice between the direct solver and CG depends on the formulation and on whether the polynomial constraints `g(x) >= 0` are active (binding) at the solution. The formulations below are those of [arXiv:2412.19776](https://arxiv.org/abs/2412.19776), with localizing matrices added:
+
+- **moment formulation**, equation (6): the variables are the moments. It has fewer variables and suits the direct solver.
+- **Gram matrix formulation**, equation (11): the variables are the entries of the Gram matrices, and the linear constraints are replaced by an ``\ell_1`` penalty. It has many more variables, but each of them appears in one matrix only, which suits CG. Do not use `kit = 0` here for larger problems, as the Schur complement matrix may not fit in memory.
+
+Recommended choice:
+
+- **no constraint is active at the solution, and the moment matrix has low rank**: CG with the Gram matrix formulation and
+  ```julia
+  kit = 1
+  preconditioner = 1
+  erank = 5
+  erank_tol = 10
+  scaling = 1
+  ```
+- **some constraint is active at the solution**: the direct solver (`kit = 0`) with the moment formulation. In the middle iterations, the scaling matrix of the moment matrix can have many large eigenvalues even if the solution has low rank. The preconditioner is then not effective, and CG is slow or fails. A larger `erank` reduces the number of CG iterations but did not make CG faster than the direct solver in our tests.
+
+If you do not know whether a constraint is active, start with CG and watch the number of CG iterations: if it grows to many hundreds in one iteration of Loraine while the DIMACS error is still large, switch to the direct solver.
+
+As an example, these are times for second-order relaxations of random binary quadratic problems with 25 variables, where no added constraint is active at the solution:
+
+| Added constraints | CG, Gram matrix formulation | Direct, moment formulation |
+|:------------------|----------------------------:|---------------------------:|
+| 1                 | 25 s                        | 211 s                      |
+| 3                 | 45 s                        | 179 s                      |
