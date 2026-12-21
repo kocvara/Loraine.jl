@@ -206,6 +206,9 @@ struct RankOneBlock{T}
     contraction::SparseMatrixCSC{T,Int}
 end
 
+# See `set_corrections!`
+const MAX_CORRECTIONS = 10
+
 mutable struct MyM{T,M,F,C}
     const model::M # `LRO.ModelWorkspace`
     AAAATtau_fact::F
@@ -220,6 +223,9 @@ mutable struct MyM{T,M,F,C}
     const chunk::Vector{Matrix{T}}
     const xx::Vector{Vector{T}}
     const yy::Vector{Matrix{T}}
+    const y::Vector{T}
+    # Number of corrections of the SMW formula, see `set_corrections!`
+    corrections::Int
 end
 
 mutable struct Halpha{T,M,F}
@@ -1119,17 +1125,6 @@ function fill_AAAATtau!(halpha, solver, baseline)
     return
 end
 
-function preconditioner_weights!(weights, base::AbstractVector)
-    weights .= sqrt.(1 ./ base)
-    return
-end
-
-function preconditioner_weights!(weights, base)
-    indices = view(CartesianIndices(base), diagind(base))
-    weights .= sqrt.(1 ./ view(base, indices))
-    return
-end
-
 function factor_preconditioner!(halpha, S)
     # Checked factorization either succeeds with upper storage and info = 0,
     # or throws. Keep the wrapper already referencing this buffer on success.
@@ -1246,13 +1241,16 @@ function Prec_for_CG_tilS_prep(solver::MySolver{T}, halpha) where {T}
         else #fast formula
             # Reuse the application's scratch; y_buffer holds the live RHS.
             weights = halpha.cg_preconditioner.AAAAinvx
-            preconditioner_weights!(
-                weights,
-                isnothing(halpha.AAAATtau) ? halpha.AAAATtau_fact.diag :
-                halpha.AAAATtau,
-            )
-
-            S = prec_alpha_S!(solver, halpha, weights)
+            if isnothing(halpha.AAAATtau)
+                weights .= sqrt.(1 ./ halpha.AAAATtau_fact.diag)
+                S = prec_alpha_S!(solver, halpha, weights)
+            else
+                fill!(weights, one(T))
+                rank_one_columns!(solver, halpha, weights)
+                t, S, solved_t = halpha.cg_assembly
+                ldiv!(solved_t, halpha.AAAATtau_fact, t)
+                mul!(S, t', solved_t)
+            end
         end
 
         # Schur complement for the SMW formula
@@ -1309,6 +1307,7 @@ function MyM{T,M,F,C}(
        workspace.Z === Z
         workspace.AAAATtau_fact = AAAATtau_fact
         workspace.cholS = cholS
+        workspace.corrections = 0
         return workspace
     end
     if !isnothing(workspace)
@@ -1327,6 +1326,8 @@ function MyM{T,M,F,C}(
             workspace.chunk,
             workspace.xx,
             workspace.yy,
+            workspace.y,
+            0,
         )
     end
     nvar = model.model.meta.nvar
@@ -1345,48 +1346,63 @@ function MyM{T,M,F,C}(
         [zeros(T, size(u)) for u in Umat],
         [zeros(T, size(u, 1)) for u in Umat],
         [zeros(T, size(z)) for z in Z],
+        zeros(T, sizeS),
+        0,
     )
 end
 
-function prec_alpha_S!(solver::MySolver{T}, halpha, weights) where {T}
+# Set the first matrix of `halpha.cg_assembly` to `Diagonal(weights) * V` where
+# the preconditioner is `AAAATtau + V * V'`, when all the ranks are one.
+function rank_one_columns!(solver::MySolver{T}, halpha, weights) where {T}
+    sizeS = sum(length, halpha.Umat; init = 0)
+    t, _, _ = cg_assembly!(halpha, T, solver.model.meta.ncon, sizeS)
+    blocks = cg_rank_one!(halpha, solver.workspace)
+    offset = 0
+    for i in LRO.matrix_indices(solver.model)
+        n = size(halpha.Z[i.value], 1)
+        # Native ranges keep SparseArrays multiplication valid on 32-bit.
+        columns = Int(offset+1):Int(offset+n)
+        rank_one_product!(
+            view(t, :, columns),
+            blocks[i.value],
+            halpha.Umat[i.value],
+            halpha.Z[i.value],
+            weights,
+        )
+        offset += n
+    end
+    return
+end
+
+function prec_alpha_S!(solver::MySolver, halpha, weights)
     @timeit solver.to "prec3" begin
-        sizeS = sum(length, halpha.Umat; init = 0)
-        t, S, _ = cg_assembly!(halpha, T, solver.model.meta.ncon, sizeS)
-        blocks = cg_rank_one!(halpha, solver.workspace)
-        offset = 0
-        for i in LRO.matrix_indices(solver.model)
-            n = size(halpha.Z[i.value], 1)
-            # Native ranges keep SparseArrays multiplication valid on 32-bit.
-            columns = Int(offset+1):Int(offset+n)
-            rank_one_product!(
-                view(t, :, columns),
-                blocks[i.value],
-                halpha.Umat[i.value],
-                halpha.Z[i.value],
-                weights,
-            )
-            offset += n
-        end
+        rank_one_columns!(solver, halpha, weights)
+        t, S, _ = halpha.cg_assembly
         mul!(S, t', t)
     end
     return S
 end
 
-function (t::MyM)(Mx::Vector{T}, x::Vector{T}) where {T}
-    ldiv!(t.AAAAinvx, t.AAAATtau_fact, x)
+# The preconditioner is `P = D + V * V'` where `D` is `AAAATtau` and `V` has one
+# block of columns `A_i' * (U_i ⊗ Z_i)` per matrix.
+# Set `t.y33 = V' * x`, up to the sign of the native Jacobian. This sign cancels
+# with the one of its adjoint in `low_rank_product!`.
+function low_rank_adjoint!(t::MyM, x)
     offset = 0
     for mat_idx in LRO.matrix_indices(t.model)
         i = mat_idx.value
-        # The signs of the native Jacobian and its adjoint below cancel.
-        y22 = LRO.unsafe_jprod(t.model, t.AAAAinvx, mat_idx)
+        y22 = LRO.unsafe_jprod(t.model, x, mat_idx)
         # U is thin: preserve the cheaper right-first multiplication order.
         mul!(t.AyU[i], y22, t.Umat[i])
         mul!(t.chunk[i], t.Z[i]', t.AyU[i])
         copyto!(t.y33, offset + 1, t.chunk[i], 1, length(t.chunk[i]))
         offset += length(t.chunk[i])
     end
-    ldiv!(t.cholS, t.y33)
+    return
+end
 
+# Set `t.yy2 = V * t.y33`, up to the same sign as in `low_rank_adjoint!`.
+function low_rank_product!(t::MyM{T}) where {T}
     fill!(t.yy2, zero(T))
     offset = 0
     for mat_idx in LRO.matrix_indices(t.model)
@@ -1403,9 +1419,80 @@ function (t::MyM)(Mx::Vector{T}, x::Vector{T}) where {T}
         end
         LRO.add_jtprod!(t.model, t.yy[i], t.yy2, mat_idx)
     end
+    return
+end
+
+# Mx -= D \ (V * t.y33). The vector that is subtracted is left in `t.yyy2`.
+function subtract_low_rank!(Mx, t::MyM)
+    low_rank_product!(t)
     ldiv!(t.yyy2, t.AAAATtau_fact, t.yy2)
-    @. Mx = t.AAAAinvx - t.yyy2
+    Mx .-= t.yyy2
+    return
+end
+
+# SMW formula: `y = S \ (V' * (D \ x))` with `S = I + V' * (D \ V)`, and then
+# `P \ x = D \ (x - V * y)`.
+function smw!(Mx, t::MyM, x)
+    ldiv!(t.AAAAinvx, t.AAAATtau_fact, x)
+    low_rank_adjoint!(t, t.AAAAinvx)
+    ldiv!(t.cholS, t.y33)
+    copyto!(t.y, t.y33)
+    copyto!(Mx, t.AAAAinvx)
+    subtract_low_rank!(Mx, t)
+    return
+end
+
+# `Mx` is the scaled residual, and `y` the solution, of a least squares problem
+# whose normal equations have the matrix `S`. When `S` is ill-conditioned, `Mx`
+# is much smaller than the terms of the difference that defines it, so its
+# relative error is large. The exact solution satisfies `y = V' * Mx`. Unlike
+# `x - P * Mx`, the residual of this equation is accurate, so it can be used to
+# correct `y` and `Mx`.
+function correct_smw!(Mx, t::MyM)
+    low_rank_adjoint!(t, Mx)
+    t.y33 .-= t.y
+    ldiv!(t.cholS, t.y33)
+    t.y .+= t.y33
+    subtract_low_rank!(Mx, t)
+    return
+end
+
+function (t::MyM)(Mx::Vector{T}, x::Vector{T}) where {T}
+    smw!(Mx, t, x)
+    for _ in 1:t.corrections
+        correct_smw!(Mx, t)
+    end
     return Mx
+end
+
+set_corrections!(::Any, x, Mx) = nothing
+
+# Choose the number of corrections as the one needed for `V * V' * x`, where `x`
+# is the right-hand side of the linear system, as the cancellation occurs in the
+# range of `V`. The number is then the same in every CG iteration, so that the
+# preconditioner is a linear operator. Relative errors well below one already
+# slow down CG, hence the tolerance. `Mx` is overwritten.
+function set_corrections!(t::MyM{T}, x, Mx) where {T}
+    t.corrections = 0
+    isempty(t.y) && return
+    low_rank_adjoint!(t, x)
+    low_rank_product!(t)
+    smw!(Mx, t, t.yy2)
+    previous = T(Inf)
+    for k in 0:MAX_CORRECTIONS
+        correct_smw!(Mx, t)
+        # Relative error after `k` corrections
+        change = norm(t.yyy2) / norm(Mx)
+        if !(change < previous)
+            # The corrections stagnate or diverge. Only keep them if they help.
+            t.corrections = previous < 0.01 ? k - 1 : 0
+            return
+        end
+        t.corrections = k
+        change <= 10 * sqrt(eps(T)) && return
+        previous = change
+    end
+    return
 end
 
 end #module

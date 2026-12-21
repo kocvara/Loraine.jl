@@ -315,12 +315,7 @@ end
                     i in eachindex(dims)
                 ]...,
             )
-            factor = if scalars == :general && rank == 1
-                Diagonal(diag(halpha.AAAATtau))
-            else
-                halpha.AAAATtau_fact
-            end
-            expected = I + V' * (factor \ V)
+            expected = I + V' * (halpha.AAAATtau_fact \ V)
             @test solver.y_buffer == rhs
             if T == Float64 && rank == 1
                 if scalars == :general
@@ -489,7 +484,11 @@ end
     end
 end
 
-function two_block_solver(T; kws...)
+function two_block_solver(
+    T;
+    scalars = (Int64[1, 3], Int64[1, 2], T[1, 2]),
+    kws...,
+)
     rng = MersenneTwister(31)
     dims, nvar = [5, 3], 4
     A = [
@@ -501,7 +500,7 @@ function two_block_solver(T; kws...)
         A,
         ones(T, nvar),
         SparseVector{T,Int64}(sparsevec(ones(T, 2))),
-        sparse(Int64[1, 3], Int64[1, 2], T[1, 2], nvar, 2),
+        sparse(scalars..., nvar, 2),
         Int64.(dims),
     )
     state = Loraine.Solvers.Solver{T}(
@@ -625,6 +624,75 @@ end
             storage(-G),
         )
     end
+end
+
+@testset "Rank-one preconditioner with coupled scalar constraints" begin
+    LS = Loraine.Solvers
+    for T in (Float64, Float32)
+        # The first scalar constraint involves two variables.
+        scalars = (Int64[1, 2, 3], Int64[1, 1, 2], T[10, -10, 2])
+        solver, halpha = two_block_solver(T; scalars, erank = 1)
+        set_scaling!(solver, ([1, 2, 3, 100, 400], [1, 2, 100]))
+        LS.Prec_for_CG_tilS_prep(solver, halpha)
+        @test LS.all_rank_one(halpha)
+        P = Matrix(halpha.AAAATtau)
+        @test !isdiag(P)
+        for i in 1:2
+            V =
+                Matrix(solver.workspace.coefficient_buffer[i])' *
+                kron(halpha.Umat[i], halpha.Z[i])
+            P += V * V'
+        end
+        op = LS.make_preconditioner(halpha, solver.workspace)
+        for x in eachcol(Matrix{T}(I, 4, 4))
+            @test op(zeros(T, 4), Vector(x)) ≈ P \ x
+        end
+    end
+end
+
+@testset "Corrections of an ill-conditioned preconditioner" begin
+    LS = Loraine.Solvers
+    n = 6
+    entries = [(i, j) for j in 1:3 for i in 1:j]
+    A = [
+        sparse(unique([i, j]), unique([j, i]), ones(i == j ? 1 : 2), 3, 3)
+        for _ in 1:1, (i, j) in entries
+    ]
+    model = LRO.ModelWorkspace(
+        LRO.primal_model(
+            LRO.DualModel(
+                [spzeros(3, 3)],
+                A,
+                zeros(n),
+                SparseVector{Float64,Int64}(spzeros(0)),
+                SparseMatrixCSC{Float64,Int64}(spzeros(n, 0)),
+                Int64[3],
+            ),
+        ),
+    )
+    U, Z = [reshape([1.0, 2.0, 3.0], 3, 1)], [[1.0 0 0; 2 1 0; 1 3 2]]
+    V = Matrix(model.coefficient_buffer[1])' * kron(U[1], Z[1])
+    function relative_error(d, corrections)
+        D = Diagonal(d)
+        S = cholesky(Symmetric(I + V' * (D \ V)))
+        op = LS.MyM(model, D, U, Z, S)
+        x = V * (V' * ones(n))
+        LS.set_corrections!(op, ones(n), zeros(n))
+        chosen = op.corrections
+        corrections || (op.corrections = 0)
+        exact = Float64.((big.(Matrix(D)) + big.(V) * big.(V)') \ big.(x))
+        return norm(op(zeros(n), x) - exact) / norm(exact), chosen
+    end
+    # Nothing to correct
+    error, chosen = relative_error(ones(n), true)
+    @test chosen == 0
+    @test error < 1e-10
+    # The entries of `D` have very different magnitudes.
+    d = [1e-11, 1e-3, 1e-9, 1e-5, 1e-10, 1e-7]
+    error, chosen = relative_error(d, true)
+    @test 1 <= chosen <= LS.MAX_CORRECTIONS
+    @test error < 1e-6
+    @test relative_error(d, false)[1] > 100 * error
 end
 
 @testset "Solve with one rank per matrix" begin

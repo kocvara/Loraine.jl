@@ -28,6 +28,7 @@ function solve_cg(solver, A, h, M)
     tol = Float64(cg_tolerance(solver, h))
     max_iter = Int64(10000)
     direction = solver.dely
+    set_corrections!(M, h, direction)
     fill!(direction, 0)
     exit_code, num_iters = cg!(
         A,
