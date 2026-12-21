@@ -262,11 +262,57 @@ end
     solver.regcount = 5
     workspace = solver.chol_work
     Loraine.Solvers.predictor(solver, halpha)
-    @test solver.status == 3
+    @test solver.status == 5
     @test solver.regcount == 6
     @test iszero(solver.BBBB)
     @test solver.cholBBBB.factors === workspace
     @test Matrix(solver.cholBBBB) ≈ Matrix{Float64}(I, 2, 2)
+
+    # The step is not taken, so that the last iterate is returned.
+    solver, halpha = singular_schur_solver()
+    solver.regcount = 5
+    X, S, y = copy(solver.X), copy(solver.S), copy(solver.y)
+    Loraine.Solvers.myIPstep(solver, halpha)
+    @test solver.status == 5
+    @test solver.X == X
+    @test solver.S == S
+    @test solver.y == y
+end
+
+@testset "Unboundedness when the Schur complement is singular" begin
+    # maximize y s.t. [1 0; 0 1] - y * A ⪰ 0
+    for (a, unbounded) in ((-1.0, true), (1.0, false))
+        LS = Loraine.Solvers
+        LRO = LS.LRO
+        A = sparse([1], [1], [a], 2, 2)
+        model = LRO.DualModel(
+            [sparse(Matrix{Float64}(I, 2, 2))],
+            reshape([A], 1, 1),
+            [1.0],
+            SparseVector{Float64,Int64}(spzeros(0)),
+            SparseMatrixCSC{Float64,Int64}(spzeros(1, 0)),
+            Int64[2],
+        )
+        state = LS.Solver{Float64}(model; kit = 0, verb = 0)
+        solver, halpha = state.solver, state.halpha
+        solver.to = LS.TimerOutput()
+        LS.setup_solver(solver, halpha)
+        LS.initial_point(solver)
+        # `Rd` is the error of `S = C - A'y`.
+        solver.y .= 1e6
+        fill!(solver.X, 0)
+        fill!(solver.Rd, 0)
+        if !unbounded
+            # The slack is not positive semidefinite so `Rd` cannot be small.
+            solver.Rd[LRO.MatrixIndex(1)][1, 1] = -1e6
+        end
+        LS.give_up_schur!(solver, "test")
+        @test solver.status == (unbounded ? 3 : 5)
+        # A small objective does not show anything.
+        solver.y .= 1
+        LS.give_up_schur!(solver, "test")
+        @test solver.status == 5
+    end
 end
 
 @testset "Newton scratch across multiple PSD blocks" begin

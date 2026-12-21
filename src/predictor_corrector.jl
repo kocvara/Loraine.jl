@@ -2,11 +2,44 @@ using ConjugateGradients
 using GenericLinearAlgebra
 
 # Fill `chol_work` with the identity and store its (trivial) Cholesky, so that
-# `cholBBBB` stays a valid `Cholesky` even on the give-up path (status = 3).
+# `cholBBBB` stays a valid `Cholesky` even on the give-up path
+# (status 3 or 5).
 function set_identity_chol!(solver::MySolver)
     fill!(solver.chol_work, 0)
     view(solver.chol_work, diagind(solver.chol_work)) .= 1
     solver.cholBBBB = cholesky!(Hermitian(solver.chol_work))
+    return
+end
+
+# If `S = C - A'y - Rd ⪰ 0`, every feasible `X` satisfies
+# `b'y = ⟨A'y, X⟩ <= (norm(C) + norm(Rd)) * norm(X)`. So if this returns `true`,
+# `norm(X) >= 1000 * norm(b)`: there is probably no feasible `X`, and `b'y` is
+# unbounded along `y`. In addition, the two objective values have to differ, as
+# they are close to each other near the solution of a bounded problem.
+function is_unbounded_direction(solver::MySolver)
+    model = solver.model
+    dobj = LRO.dual_obj(model, solver.y)
+    pobj = NLPModels.obj(model, solver.X)
+    C_norm = norm(LRO.grad(model, LRO.ScalarIndex))
+    for i in LRO.matrix_indices(model)
+        C_norm = hypot(C_norm, norm(LRO.grad(model, i)))
+    end
+    violation = (C_norm + norm(solver.Rd)) * norm(LRO.cons_constant(model))
+    return dobj > 0 && pobj < dobj / 2 && violation <= 1e-3 * dobj
+end
+
+# The Schur complement also becomes singular for unbounded problems, so check
+# whether the last iterate shows it before reporting a numerical failure.
+function give_up_schur!(solver::MySolver, reason)
+    solver.status = is_unbounded_direction(solver) ? 3 : 5
+    if solver.verb > 0
+        if solver.status == 3
+            @warn("$reason, problem probably unbounded (stopping status = 3)")
+        else
+            @warn("$reason, giving up (stopping status = 5)")
+        end
+    end
+    set_identity_chol!(solver)
     return
 end
 
@@ -145,11 +178,7 @@ function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
             icount = 0
             solver.regcount += 1
             if solver.regcount > 5
-                if solver.verb > 0
-                    @warn("too many regularizations of H, giving up")
-                end
-                set_identity_chol!(solver)
-                solver.status = 3
+                give_up_schur!(solver, "too many regularizations of H")
                 return
             end
             while true
@@ -160,11 +189,7 @@ function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
                 issuccess(chol) && break
                 icount += 1
                 if icount > 1000
-                    if solver.verb > 0
-                        @warn("H cannot be made positive definite, giving up")
-                    end
-                    set_identity_chol!(solver)
-                    solver.status = 3
+                    give_up_schur!(solver, "H cannot be made positive definite")
                     return
                 end
             end
