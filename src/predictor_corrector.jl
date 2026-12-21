@@ -28,9 +28,10 @@ function is_unbounded_direction(solver::MySolver)
     return dobj > 0 && pobj < dobj / 2 && violation <= 1e-3 * dobj
 end
 
-# The Schur complement also becomes singular for unbounded problems, so check
-# whether the last iterate shows it before reporting a numerical failure.
-function give_up_schur!(solver::MySolver, reason)
+# The linear system also becomes hard to solve for unbounded problems, so check
+# whether the last iterate shows it before reporting a numerical failure. The
+# callers do not take the step, so that this iterate is returned.
+function give_up!(solver::MySolver, reason)
     solver.status = is_unbounded_direction(solver) ? 3 : 5
     if solver.verb > 0
         if solver.status == 3
@@ -39,6 +40,11 @@ function give_up_schur!(solver::MySolver, reason)
             @warn("$reason, giving up (stopping status = 5)")
         end
     end
+    return
+end
+
+function give_up_schur!(solver::MySolver, reason)
+    give_up!(solver, reason)
     set_identity_chol!(solver)
     return
 end
@@ -92,14 +98,10 @@ function solve_cg(solver, A, h, M)
         )
         num_iters += retry_iters
         if exit_code < 0
-            # The direction is not usable. The callers do not take the step, so
-            # that the last iterate is returned with this status.
-            solver.status = 5
-            if solver.verb > 0
-                @warn(
-                    "CG failed without preconditioning (exit code $exit_code), giving up (stopping status = 5)"
-                )
-            end
+            give_up!(
+                solver,
+                "CG failed without preconditioning (exit code $exit_code)",
+            )
         end
     end
     # CG's zero counts use native Int, but its loop counts use Int64.

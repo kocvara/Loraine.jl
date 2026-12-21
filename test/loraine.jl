@@ -279,7 +279,7 @@ end
     @test solver.y == y
 end
 
-@testset "Unboundedness when the Schur complement is singular" begin
+@testset "Unboundedness when the linear system cannot be solved" begin
     # maximize y s.t. [1 0; 0 1] - y * A ⪰ 0
     for (a, unbounded) in ((-1.0, true), (1.0, false))
         LS = Loraine.Solvers
@@ -307,6 +307,16 @@ end
             solver.Rd[LRO.MatrixIndex(1)][1, 1] = -1e6
         end
         LS.give_up_schur!(solver, "test")
+        @test solver.status == (unbounded ? 3 : 5)
+        # CG fails for an indefinite operator.
+        solver.status = 0
+        _, exit_code, _ = LS.solve_cg(
+            solver,
+            (out, x) -> out .= .-x,
+            [1.0],
+            LS.MyM_no(solver.to),
+        )
+        @test exit_code < 0
         @test solver.status == (unbounded ? 3 : 5)
         # A small objective does not show anything.
         solver.y .= 1
