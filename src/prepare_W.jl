@@ -68,8 +68,11 @@ function prepare_W_block!(solver::MySolver{T}, i) where {T}
     # Previous scaling matrices are dead here; use them for the factors.
     Ctmp = try_cholesky!(solver, W.matrix, solver.X[mat_idx], "X")
     CtmpS = try_cholesky!(solver, W.factor_inv, solver.S[mat_idx], "S")
+    # `try_cholesky!` stores `U`, so `L` would be a copy of its adjoint while
+    # `U'` is a view.
+    L, LS = Ctmp.U', CtmpS.U'
     CCtmp = solver.kron_tmp[i]
-    mul!(CCtmp, (CtmpS.L)', Ctmp.L)
+    mul!(CCtmp, LS', L)
     if T == Float64
         Dtmp, V =
             scaling_svd!(solver.kron_tmp2[i], CCtmp, solver.eigen_workspaces[i])
@@ -86,17 +89,17 @@ function prepare_W_block!(solver::MySolver{T}, i) where {T}
         fill!(solver.DDsi[i], one(T))
     end
 
-    mul!(W.factor, Ctmp.L, V)
+    mul!(W.factor, L, V)
     rmul!(W.factor, Diagonal(solver.DDsi[i]))
 
     # Consume the S factor before overwriting W.factor_inv with its result.
     copyto!(solver.Si[i], I)
-    ldiv!(CtmpS.L, solver.Si[i])
-    ldiv!(CtmpS.L', solver.Si[i])
+    ldiv!(LS, solver.Si[i])
+    ldiv!(LS', solver.Si[i])
     # As `W.factor = L * V * Diagonal(DDsi)` where `L` is the Cholesky factor
     # of `X` and `V` is orthogonal, its inverse is `Diagonal(DDsi)⁻¹ * V' / L`.
     adjoint!(W.factor_inv, V)
-    rdiv!(W.factor_inv, Ctmp.L)
+    rdiv!(W.factor_inv, L)
     W.factor_inv ./= solver.DDsi[i]
     # `L` is stored in `W.matrix` so it is overwritten last.
     LinearAlgebra.mul!(W.matrix, W.factor, W.factor')
