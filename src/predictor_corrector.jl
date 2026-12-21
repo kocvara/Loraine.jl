@@ -203,7 +203,15 @@ function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
         if solver.preconditioner == 0
             M = MyM_no(solver.to)
         elseif solver.preconditioner == 1
-            Prec_for_CG_tilS_prep(solver, halpha)
+            # The factorizations fail if the scaling matrices are numerically
+            # singular, e.g., for unbounded problems.
+            try
+                Prec_for_CG_tilS_prep(solver, halpha)
+            catch err
+                err isa PosDefException || rethrow()
+                give_up!(solver, "the preconditioner cannot be factorized")
+                return
+            end
             M = make_preconditioner(halpha, solver.workspace)
             halpha.cg_preconditioner = M
         elseif solver.preconditioner == 2 || solver.preconditioner == 4

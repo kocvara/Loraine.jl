@@ -325,6 +325,27 @@ end
     end
 end
 
+@testset "Preconditioner that cannot be factorized" begin
+    LS = Loraine.Solvers
+    model = Loraine.loraine(THETA1, Dict("verb" => 0, "kit" => 1))
+    state = unsafe_backend(model).solver
+    solver, halpha = state.solver, state.halpha
+    solver.to = LS.TimerOutput()
+    LS.setup_solver(solver, halpha)
+    LS.initial_point(solver)
+    LS.find_mu(solver)
+    LS.prepare_W(solver)
+    # `2W - U * U'` is not positive definite.
+    W = solver.W[LS.LRO.MatrixIndex(1)].matrix
+    W .= -Matrix(I, size(W)...)
+    X, S, y = copy(solver.X), copy(solver.S), copy(solver.y)
+    LS.predictor(solver, halpha)
+    @test solver.status == 5
+    @test solver.X == X
+    @test solver.S == S
+    @test solver.y == y
+end
+
 @testset "Newton scratch across multiple PSD blocks" begin
     for kit in (0, 1)
         model = Model(Loraine.Optimizer)
