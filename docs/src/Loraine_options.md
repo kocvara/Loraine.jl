@@ -28,7 +28,7 @@ matrix are chosen with the `"dense_condition"` option of
     - for the direct solver (`kit = 0`), value about `1e-7` should give a similar precision as default MOSEK
     - for the iterative solver (`kit = 1`), `eDIMACS` may need to be increased to `1e-6` or even `1e-5` to guarantee convergence of Loraine.
     - for the iterative solver (`kit = 1`), `tol_cg_min` should always be smaller than or equal to `eDIMACS`
-    - for the iterative solver (`kit = 1`), CG may use a smaller tolerance than `tol_cg_min`, so that its residual does not keep the primal infeasibility above `eDIMACS`
+    - for the iterative solver (`kit = 1`), CG may use a smaller tolerance than `tol_cg` and `tol_cg_min`, so that its residual stays small compared to the current DIMACS error and does not keep the primal infeasibility above `eDIMACS`
 
 - `preconditioner`
     - **per CG iteration**, 0 is faster (lower complexity) than 2 which is faster than 1
@@ -48,4 +48,6 @@ matrix are chosen with the `"dense_condition"` option of
 
 - `timing` is not used when Loraine is called from JuMP
 
-- `tol_cg, tol_cg_up, aamat`: it is not recommended to change values of these options, unless you really want to
+- `aamat`: `1` may need fewer CG iterations than the default `2` for moment relaxations, but many more for other problems
+
+- `tol_cg, tol_cg_up`: it is not recommended to change values of these options, unless you really want to

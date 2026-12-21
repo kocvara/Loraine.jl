@@ -459,6 +459,16 @@ end
     solver.tol_cg = 1e-3
     solver.eDIMACS = 1e-6
     target = 1e-7 * (1 + norm(Loraine.LRO.cons_constant(solver.model)))
+    # The DIMACS error is not known in the first iteration.
+    solver.iter = 1
+    solver.err = ntuple(_ -> NaN, 6)
+    @test LS.cg_tolerance(solver, [1e6, 0.0]) == solver.tol_cg
+    # The residual follows the current error, which may have negative terms.
+    solver.iter = 2
+    solver.err = (1e-2, 0.0, 0.0, 0.0, -1e-2, 0.0)
+    @test LS.cg_tolerance(solver, [1e6, 0.0]) ≈ 200 * target / 1e6
+    # Close to the solution, it follows `eDIMACS`.
+    solver.err = ntuple(_ -> 1e-7, 6)
     @test (@inferred LS.cg_tolerance(solver, zeros(2))) == solver.tol_cg
     @test LS.cg_tolerance(solver, [1e-6, 0.0]) == solver.tol_cg
     @test LS.cg_tolerance(solver, [1e6, 0.0]) ≈ target / 1e6

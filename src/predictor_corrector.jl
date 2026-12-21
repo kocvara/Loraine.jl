@@ -11,10 +11,15 @@ function set_identity_chol!(solver::MySolver)
 end
 
 # The CG residual becomes primal infeasibility, but `tol_cg` is relative to
-# `norm(h)`, which grows as the iterates approach the boundary of the cone.
+# `norm(h)`, which grows as the iterates approach the boundary of the cone. The
+# residual only needs to be small compared to the current DIMACS error, so it is
+# not reduced to the level of `eDIMACS` before the last iterations.
 function cg_tolerance(solver::MySolver{T}, h) where {T}
+    # `solver.err` is not available before the end of the first iteration
+    solver.iter <= 1 && return solver.tol_cg
     b = LRO.cons_constant(solver.model)
-    target = solver.eDIMACS * (1 + norm(b)) / 10
+    error = max(solver.eDIMACS, T(sum(abs, solver.err)) / 100)
+    target = error * (1 + norm(b)) / 10
     return min(solver.tol_cg, max(target / norm(h), 4 * eps(T)))
 end
 

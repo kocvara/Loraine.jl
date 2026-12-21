@@ -590,6 +590,43 @@ end
     @test Loraine.Solvers.numerical_rank([-1e-20, 1.0, 1.0], 100.0, 3) == 2
 end
 
+@testset "Diagonal that replaces the small eigenvalues" begin
+    for T in (Float64, Float32)
+        solver, halpha = two_block_solver(T; erank = [0, 0])
+        @test solver.aamat == 2
+        # The scaling matrices are 2I and 3I.
+        set_scaling!(solver, (fill(4, 5), fill(9, 3)))
+        Loraine.Solvers.Prec_for_CG_tilS_prep(solver, halpha)
+        @test halpha.baseline ≈ fill(T(13), 4)
+        # It is exact if the columns of the Jacobian are orthogonal.
+        solver.aamat = 1
+        Loraine.Solvers.Prec_for_CG_tilS_prep(solver, halpha)
+        J1, J2 = solver.workspace.coefficient_buffer
+        AtA(J) = diag(Matrix(J)' * Matrix(J))
+        @test halpha.baseline ≈ 4 * AtA(J1) + 9 * AtA(J2)
+    end
+end
+
+@testset "Regularized Cholesky of the sparse part" begin
+    LS = Loraine.Solvers
+    # Numerically singular, with a diagonal of very different magnitudes.
+    H = [1e-10 0 0; 0 1e10 1e10; 0 1e10 1e10*(1-1e-15)]
+    for storage in (Matrix, sparse)
+        @test !issuccess(LS._cholesky!(nothing, storage(H)))
+        F = LS._regularized_cholesky!(nothing, storage(H))
+        @test issuccess(F)
+        # The small entry is kept.
+        @test (F\[1.0, 0, 0])[1] ≈ 1e10 rtol = 1e-6
+        # The factor can be reused for a matrix with the same pattern.
+        G = [1.0 0 0; 0 2 1; 0 1 2]
+        @test LS._regularized_cholesky!(F, storage(G)) \ ones(3) ≈ G \ ones(3)
+        @test_throws PosDefException LS._regularized_cholesky!(
+            nothing,
+            storage(-G),
+        )
+    end
+end
+
 @testset "Solve with one rank per matrix" begin
     for options in (
             ["erank" => [1, 0]],

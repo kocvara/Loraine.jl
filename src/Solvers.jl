@@ -233,6 +233,10 @@ mutable struct Halpha{T,M,F}
     cg_preconditioner::Union{Nothing,MyM{T,M,F,Cholesky{T,Matrix{T}}}}
     cg_assembly::Union{Nothing,NTuple{3,Matrix{T}}}
     cg_rank_one::Union{Nothing,Vector{RankOneBlock{T}}}
+    # `diag(A_i' * A_i)` of each matrix block, for `aamat = 1`
+    AtA_diag::Vector{Vector{T}}
+    # Diagonal that replaces `sum_i A_i' * (W0_i ⊗ W0_i) * A_i`
+    baseline::Vector{T}
 
     function Halpha{T,M,F}(kit::Int64) where {T,M,F}
         return new{T,M,F}(
@@ -246,6 +250,8 @@ mutable struct Halpha{T,M,F}
             nothing,
             nothing,
             nothing,
+            Vector{T}[],
+            T[],
         )
     end
 end
@@ -337,7 +343,7 @@ const DEFAULT_OPTIONS = Dict{String,Any}(
     "preconditioner" => 1,
     "erank" => 1,
     "erank_tol" => 0.0,
-    "aamat" => 1,
+    "aamat" => 2,
     "fig_ev" => 0,
     "verb" => 1,
     "initpoint" => 0,
@@ -362,7 +368,7 @@ function load(model, options::Dict; T = Float64)
     preconditioner = Int64(get(options, "preconditioner", 1))
     erank = _erank(get(options, "erank", 1))
     erank_tol = Float64(get(options, "erank_tol", 0.0))
-    aamat = Int64(get(options, "aamat", 1))
+    aamat = Int64(get(options, "aamat", 2))
     fig_ev = Int64(get(options, "fig_ev", 0))
     verb = Int64(get(options, "verb", 1))
     initpoint = Int64(get(options, "initpoint", 0))
@@ -629,6 +635,8 @@ function setup_solver(solver::MySolver{T}, halpha::Halpha) where {T}
     halpha.AAAATtau = nothing
     halpha.AAAATtau_diag = zeros(T, ncon)
     halpha.AAAATtau_fact = nothing
+    empty!(halpha.AtA_diag)
+    empty!(halpha.baseline)
 
     for mat_idx in LRO.matrix_indices(solver.model)
         dim = LRO.side_dimension(solver.model, mat_idx)
@@ -1052,11 +1060,32 @@ end
 _zero_entries!(H::SparseMatrixCSC) = fill!(nonzeros(H), zero(eltype(H)))
 _zero_entries!(H::Matrix) = fill!(H, zero(eltype(H)))
 
-_cholesky!(::Nothing, H) = cholesky(Hermitian(H))
-_cholesky!(F::SparseArrays.CHOLMOD.Factor, H) = cholesky!(F, Hermitian(H))
+# The factorization may have failed; check it with `issuccess`.
+_cholesky!(::Nothing, H) = cholesky(Hermitian(H); check = false)
+function _cholesky!(F::SparseArrays.CHOLMOD.Factor, H)
+    return cholesky!(F, Hermitian(H); check = false)
+end
 function _cholesky!(F::Cholesky, H::Matrix)
     copyto!(F.factors, H)
-    cholesky!(Hermitian(F.factors))
+    return cholesky!(Hermitian(F.factors); check = false)
+end
+
+# Near the solution, the diagonal of `H` spreads over more orders of magnitude
+# than the precision of `T`, so `H` can be numerically singular. It is only used
+# in the preconditioner, so we may increase its diagonal. The increase is
+# relative to each entry, as a multiple of `I` would swamp the small ones.
+function _regularized_cholesky!(F, H)
+    T = eltype(H)
+    F = _cholesky!(F, H)
+    increase = 100 * eps(T)
+    while !issuccess(F)
+        increase > 1 && throw(PosDefException(1))
+        for i in axes(H, 1)
+            H[i, i] *= 1 + increase
+        end
+        F = _cholesky!(F, H)
+        increase *= 100
+    end
     return F
 end
 
@@ -1067,7 +1096,7 @@ function fill_AAAATtau!(halpha, solver, baseline)
     H = halpha.AAAATtau
     if isnothing(H)
         d = halpha.AAAATtau_fact.diag
-        fill!(d, baseline)
+        copyto!(d, baseline)
         for k in axes(C, 2)
             w = X[k] * solver.S_lin_inv[k]
             for p in nzrange(C, k)
@@ -1078,7 +1107,7 @@ function fill_AAAATtau!(halpha, solver, baseline)
     end
     _zero_entries!(H)
     for i in axes(H, 1)
-        H[i, i] = baseline
+        H[i, i] = baseline[i]
     end
     for k in axes(C, 2)
         w = X[k] * solver.S_lin_inv[k]
@@ -1086,7 +1115,7 @@ function fill_AAAATtau!(halpha, solver, baseline)
             H[rows[q], rows[p]] += w * values[q] * conj(values[p])
         end
     end
-    halpha.AAAATtau_fact = _cholesky!(halpha.AAAATtau_fact, H)
+    halpha.AAAATtau_fact = _regularized_cholesky!(halpha.AAAATtau_fact, H)
     return
 end
 
@@ -1112,12 +1141,36 @@ function factor_preconditioner!(halpha, S)
     return
 end
 
+# `diag(A_i' * A_i)`, i.e., the squared norms of the coefficient matrices of
+# each variable in matrix `i`. The coefficients do not change, so this is
+# computed once.
+function init_AtA_diag!(halpha::Halpha{T}, solver) where {T}
+    nvar = solver.model.meta.ncon
+    length(halpha.baseline) == nvar && return
+    resize!(halpha.baseline, nvar)
+    empty!(halpha.AtA_diag)
+    buffer = solver.workspace.coefficient_buffer
+    for i in LRO.matrix_indices(solver.model)
+        if isnothing(buffer)
+            push!(halpha.AtA_diag, ones(T, nvar))
+            continue
+        end
+        J = buffer[i.value]
+        @assert size(J, 2) == nvar
+        push!(halpha.AtA_diag, T.(vec(sum(abs2, J; dims = 1))))
+    end
+    return
+end
+
 function Prec_for_CG_tilS_prep(solver::MySolver{T}, halpha) where {T}
     @timeit solver.to "prec" begin
         nvar = solver.model.meta.ncon
 
         init_AAAATtau!(halpha, solver.workspace, T)
-        baseline = zero(T)
+        init_AtA_diag!(halpha, solver)
+        baseline = halpha.baseline
+        fill!(baseline, zero(T))
+        total = zero(T)
 
         lbt = 1
         if LRO.num_matrices(solver.model) > 0
@@ -1136,9 +1189,22 @@ function Prec_for_CG_tilS_prep(solver::MySolver{T}, halpha) where {T}
                 end
 
                 if solver.aamat < 3
-                    baseline += ttau^2
+                    total += ttau^2
+                    if solver.aamat == 1
+                        baseline .+= ttau^2 .* halpha.AtA_diag[ilmi]
+                    end
                 end
             end
+        end
+        if solver.aamat == 1
+            # Variables that appear in no matrix keep the identity baseline
+            for j in eachindex(baseline)
+                if iszero(baseline[j])
+                    baseline[j] = total
+                end
+            end
+        else
+            fill!(baseline, total)
         end
 
         # Factorize once here; `AAAATtau` is constant for the whole predictor/corrector
