@@ -59,7 +59,14 @@ function solve_cg(solver, A, h, M)
         )
         num_iters += retry_iters
         if exit_code < 0
-            error("CG failed without preconditioning (exit code $exit_code)")
+            # The direction is not usable. The callers do not take the step, so
+            # that the last iterate is returned with this status.
+            solver.status = 5
+            if solver.verb > 0
+                @warn(
+                    "CG failed without preconditioning (exit code $exit_code), giving up (stopping status = 5)"
+                )
+            end
         end
     end
     # CG's zero counts use native Int, but its loop counts use Int64.
@@ -183,6 +190,7 @@ function predictor(solver::MySolver{T}, halpha::Halpha) where {T}
 
         solver.cg_iter_pre += num_iters
         solver.cg_iter_tot += num_iters
+        exit_code < 0 && return
     end
 
     # @timeit solver.to "find step predictor" begin
@@ -281,6 +289,7 @@ function corrector(solver::MySolver{T}, halpha) where {T}
         end
         solver.cg_iter_cor += num_iters
         solver.cg_iter_tot += num_iters
+        exit_code < 0 && return
     end
 
     # find delX, delS

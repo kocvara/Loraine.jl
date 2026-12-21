@@ -30,6 +30,7 @@ matrix are chosen with the `"dense_condition"` option of
     - for the iterative solver (`kit = 1`), `eDIMACS` may need to be increased to `1e-6` or even `1e-5` to guarantee convergence of Loraine.
     - for the iterative solver (`kit = 1`), `tol_cg_min` should always be smaller than or equal to `eDIMACS`
     - for the iterative solver (`kit = 1`), CG may use a smaller tolerance than `tol_cg` and `tol_cg_min`, so that its residual stays small compared to the current DIMACS error and does not keep the primal infeasibility above `eDIMACS`
+    - for the iterative solver (`kit = 1`), if CG fails even without preconditioner, Loraine stops with the termination status `INTERRUPTED` and returns the last iterate, which does not satisfy `eDIMACS` in general
 
 - `preconditioner`
     - **per CG iteration**, 0 is faster (lower complexity) than 2 which is faster than 1

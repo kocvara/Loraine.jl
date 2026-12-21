@@ -445,12 +445,67 @@ end
         @test A * direction ≈ rhs
     end
     indefinite_operator = (out, x) -> mul!(out, -A, x)
-    @test_throws ErrorException Loraine.Solvers.solve_cg(
+    @test solver.status == 0
+    _, exit_code, _ = Loraine.Solvers.solve_cg(
         solver,
         indefinite_operator,
         b,
         Loraine.Solvers.MyM_no(solver.to),
     )
+    @test exit_code < 0
+    @test solver.status == 5
+end
+
+@testset "CG failure keeps the last iterate" begin
+    LS = Loraine.Solvers
+    # CG cannot reach the tolerance -1 so it fails: in the predictor if the
+    # tolerance is set before the iteration, otherwise in the corrector.
+    for in_corrector in (false, true)
+        model = Loraine.loraine(THETA1, Dict("verb" => 0, "kit" => 1))
+        state = unsafe_backend(model).solver
+        solver, halpha = state.solver, state.halpha
+        solver.to = LS.TimerOutput()
+        LS.setup_solver(solver, halpha)
+        LS.initial_point(solver)
+        X, S, y = copy(solver.X), copy(solver.S), copy(solver.y)
+        # The first iteration uses `tol_cg` as it is.
+        solver.iter = 0
+        solver.cg_iter_pre = solver.cg_iter_cor = 0
+        if in_corrector
+            solver.iter = 1
+            LS.find_mu(solver)
+            LS.prepare_W(solver)
+            LS.predictor(solver, halpha)
+            LS.sigma_update(solver)
+            @test solver.status == 0
+            solver.tol_cg = -1.0
+            LS.corrector(solver, halpha)
+            @test solver.cg_iter_cor > 0
+        else
+            solver.tol_cg = -1.0
+            LS.myIPstep(solver, halpha)
+            @test solver.cg_iter_pre > 0
+            @test solver.cg_iter_cor == 0
+        end
+        @test solver.status == 5
+        @test solver.X == X
+        @test solver.S == S
+        @test solver.y == y
+    end
+end
+
+@testset "CG failure is returned as a status" begin
+    model = read_from_file(THETA1)
+    set_optimizer(model, Loraine.Optimizer)
+    set_silent(model)
+    set_attribute(model, "kit", 1)
+    # CG cannot reach a negative tolerance.
+    set_attribute(model, "tol_cg", -1.0)
+    set_attribute(model, "tol_cg_min", -1.0)
+    optimize!(model)
+    @test termination_status(model) == MOI.INTERRUPTED
+    @test all(isfinite, value.(all_variables(model)))
+    @test isfinite(objective_value(model))
 end
 
 @testset "CG tolerance accounts for the size of the right-hand side" begin

@@ -785,6 +785,8 @@ function myIPstep(solver::MySolver{T}, halpha::Halpha) where {T}
     @timeit solver.to "predictor" begin
         predictor(solver, halpha::Halpha)
     end
+    # CG failed, there is no direction for the corrector.
+    solver.status == 5 && return
 
     sigma_update(solver)
 
