@@ -626,15 +626,15 @@ end
     end
 end
 
-@testset "Rank-one preconditioner with coupled scalar constraints" begin
+@testset "Preconditioner with coupled scalar constraints" begin
     LS = Loraine.Solvers
-    for T in (Float64, Float32)
+    for T in (Float64, Float32), erank in (1, 2, [2, 0])
         # The first scalar constraint involves two variables.
         scalars = (Int64[1, 2, 3], Int64[1, 1, 2], T[10, -10, 2])
-        solver, halpha = two_block_solver(T; scalars, erank = 1)
+        solver, halpha = two_block_solver(T; scalars, erank)
         set_scaling!(solver, ([1, 2, 3, 100, 400], [1, 2, 100]))
         LS.Prec_for_CG_tilS_prep(solver, halpha)
-        @test LS.all_rank_one(halpha)
+        @test !LS.has_rank_one_formula(halpha)
         P = Matrix(halpha.AAAATtau)
         @test !isdiag(P)
         for i in 1:2
@@ -647,6 +647,26 @@ end
         for x in eachcol(Matrix{T}(I, 4, 4))
             @test op(zeros(T, 4), Vector(x)) ≈ P \ x
         end
+    end
+end
+
+@testset "Sparse solve and product for the preconditioner" begin
+    LS = Loraine.Solvers
+    rng = MersenneTwister(5)
+    for n in (1, 10, 60), density in (0.02, 0.3), k in (0, 1, 25)
+        C = sprandn(rng, n, n, density)
+        H = C * C' + I
+        # Rows that are empty, sparse and dense
+        B = sprandn(rng, n, k, 0.05)
+        n > 1 && k > 0 && (B[2, :] .= 1)
+        expected = Matrix(B)' * (Matrix(H) \ Matrix(B))
+        S = fill(NaN, k, k)
+        for F in (cholesky(Hermitian(H)), cholesky(Hermitian(Matrix(H))))
+            @test LS.gram_solve!(S, F, B) ≈ expected
+        end
+        D = Diagonal(rand(rng, n) .+ 1)
+        @test LS.gram_solve!(S, D, B) ≈ Matrix(B)' * (D \ Matrix(B))
+        @test issymmetric(S)
     end
 end
 
